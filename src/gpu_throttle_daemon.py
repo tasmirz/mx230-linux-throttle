@@ -34,7 +34,7 @@ import time
 from typing import Callable, Deque, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 LOG = logging.getLogger("gpu-throttle")
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 MODE_NORMAL = "NORMAL"
 MODE_THROTTLING = "THROTTLING"

@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-21
+
+### Added
+- **htop-style click/tap column sorting in TUI**: click/tap any process table header (`PID`, `VRAM`, `CPU%`, `BOTTLENECK`, `STATE`, `PROCESS`) to sort ascending/descending (`▲`/`▼` with highlighted active column), or use `[s]` (cycle column) and `[S]`/`[i]` (reverse order).
+- **GPU & GPU+CPU process list mode**: lists both active GPU compute processes and top CPU processes (scanned from `/proc` without cross-imports or pip deps). Toggle between `GPU+CPU` and `GPU` only by pressing `[m]` or clicking the process box title row.
+- **One-step package reinstall script (`scripts/reinstall_package.sh` & `make reinstall-pkg`)**: uninstalls existing manual/user/system/packaged installs, builds a fresh native distro package (`.pkg.tar.zst` / `.deb` / `.rpm`), installs it via the package manager, optionally enables `[cpu_throttle]` (`--enable-cpu`), and restarts `gpu-throttle.service`.
+- Added unit tests in `tests/test_tui_processes.py`.
+
 ## [0.6.0] - 2026-12-21
 
 ### Added

@@ -7,7 +7,7 @@ DESTDIR    ?=
 VERSION    := $(shell tr -d '[:space:]' < VERSION)
 
 .PHONY: all help detect menu install install-auto install-system install-user \
-        uninstall uninstall-purge build deb arch rpm monitor doctor status check test clean
+        uninstall uninstall-purge reinstall-pkg build deb arch rpm monitor doctor status check test clean
 
 all:
 	@if [ -t 0 ]; then \
@@ -33,6 +33,7 @@ help:
 	@echo "  make install-user     User/single-user install (no root; UID-scoped fallback)"
 	@echo "  make uninstall        Remove installed files (or universal uninstall if no DESTDIR)"
 	@echo "  make uninstall-purge  Remove everything including configs, logs, and state"
+	@echo "  make reinstall-pkg    Uninstall existing install & reinstall as native distro package"
 	@echo ""
 	@echo "Packaging:"
 	@echo "  make build            Auto-build packages supported by installed host tools"
@@ -91,6 +92,9 @@ uninstall:
 
 uninstall-purge:
 	./scripts/uninstall.sh --auto --purge
+
+reinstall-pkg:
+	./scripts/reinstall_package.sh
 
 build:
 	@built=0; \

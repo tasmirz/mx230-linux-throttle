@@ -18,9 +18,9 @@ import shutil
 import subprocess
 import sys
 import time
-from typing import Deque, Dict, List, Optional, Tuple
+from typing import Deque, Dict, List, Optional, Sequence, Set, Tuple
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 BUILTIN_PROFILES: Dict[str, Dict[str, float]] = {
     "balanced": {
@@ -86,6 +86,135 @@ class ComputeApp:
     used_mem_mib: str = "N/A"
     cpu_pct: Optional[float] = None
     bottleneck: str = "IDLE/WAIT"
+    source: str = "GPU"
+
+    def vram_mib_int(self) -> int:
+        if self.source != "GPU":
+            return -1
+        val = _parse_int(self.used_mem_mib)
+        return val if val is not None else -1
+
+
+PROC_COLUMNS: Tuple[Tuple[str, str, int, int], ...] = (
+    ("pid", "PID", 0, 7),
+    ("vram", "VRAM", 8, 6),
+    ("cpu", "CPU%", 15, 5),
+    ("bottleneck", "BOTTLENECK", 22, 13),
+    ("state", "STATE", 36, 7),
+    ("name", "PROCESS", 44, 40),
+)
+PROC_SORT_ORDER: Tuple[str, ...] = tuple(col[0] for col in PROC_COLUMNS)
+
+
+def column_at_x(x: int, inner_left: int) -> Optional[str]:
+    rel = x - inner_left
+    if rel < 0:
+        return None
+    for key, _label, start, width in PROC_COLUMNS:
+        if key == "name" and rel >= start:
+            return key
+        if start <= rel < start + width:
+            return key
+    return None
+
+
+def sort_processes(
+    apps: Sequence[ComputeApp],
+    sort_key: str = "vram",
+    reverse: bool = True,
+    paused_pids: Optional[Set[int]] = None,
+) -> List[ComputeApp]:
+    paused = paused_pids or set()
+
+    def key_fn(app: ComputeApp) -> Tuple:
+        if sort_key == "pid":
+            return (app.pid,)
+        if sort_key == "cpu":
+            return (app.cpu_pct if app.cpu_pct is not None else -1.0, app.vram_mib_int(), -app.pid)
+        if sort_key == "bottleneck":
+            return (app.bottleneck, app.cpu_pct or 0.0, app.pid)
+        if sort_key == "state":
+            return (1 if app.pid in paused else 0, app.vram_mib_int(), app.pid)
+        if sort_key == "name":
+            return (app.name.lower(), app.pid)
+        # default: "vram"
+        return (app.vram_mib_int(), app.cpu_pct if app.cpu_pct is not None else -1.0, -app.pid)
+
+    return sorted(apps, key=key_fn, reverse=reverse)
+
+
+def _scan_cpu_processes(
+    prev_jiffies: Dict[int, Tuple[int, float]],
+    now: float,
+    clk_tck: int,
+    exclude_pids: Set[int],
+    limit: int = 25,
+    proc_root: Path = Path("/proc"),
+) -> List[ComputeApp]:
+    """Scan /proc for active CPU processes, updating prev_jiffies deltas in place."""
+    found: List[ComputeApp] = []
+    alive: Set[int] = set()
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        alive.add(pid)
+        if pid in exclude_pids:
+            continue
+        try:
+            raw = (entry / "stat").read_text(encoding="utf-8")
+            start_p = raw.find("(")
+            end_p = raw.rfind(")")
+            if start_p == -1 or end_p == -1 or end_p <= start_p:
+                continue
+            comm = raw[start_p + 1 : end_p]
+            fields = raw[end_p + 2 :].split()
+            ppid = int(fields[1])
+            if ppid == 2 or pid == 2:
+                continue
+            jiffies = int(fields[11]) + int(fields[12])
+        except (OSError, IndexError, ValueError):
+            continue
+
+        cpu_pct: Optional[float] = None
+        prev = prev_jiffies.get(pid)
+        if prev is not None and (now - prev[1]) > 0.05:
+            dt_s = now - prev[1]
+            cpu_pct = round(max(0.0, 100.0 * (jiffies - prev[0]) / (max(1, clk_tck) * dt_s)), 1)
+        prev_jiffies[pid] = (jiffies, now)
+
+        # Resolve display name from cmdline, falling back to comm; skip empty-cmdline kthreads
+        name = comm
+        try:
+            cmd_raw = (entry / "cmdline").read_bytes()
+            if not cmd_raw:
+                continue
+            parts = [p.decode("utf-8", errors="ignore") for p in cmd_raw.split(b"\x00") if p]
+            if parts:
+                exe = os.path.basename(parts[0])
+                name = f"{exe} {parts[1]}" if len(parts) > 1 and not parts[1].startswith("-") else exe
+        except OSError:
+            continue
+
+        pct_val = cpu_pct if cpu_pct is not None else 0.0
+        bneck = "CPU-HIGH" if pct_val >= 50.0 else ("CPU-ACTIVE" if pct_val >= 5.0 else "IDLE/WAIT")
+        found.append(
+            ComputeApp(
+                pid=pid,
+                name=name,
+                used_mem_mib="-",
+                cpu_pct=cpu_pct,
+                bottleneck=bneck,
+                source="CPU",
+            )
+        )
+
+    for stale in list(prev_jiffies):
+        if stale not in alive:
+            prev_jiffies.pop(stale, None)
+
+    found.sort(key=lambda a: (a.cpu_pct if a.cpu_pct is not None else -1.0, -a.pid), reverse=True)
+    return found[:limit]
 
 
 @dataclasses.dataclass
@@ -704,9 +833,9 @@ def _init_colors() -> None:
 
 
 def _bottleneck_pair(label: str) -> int:
-    if label == "THERMAL-BOUND":
+    if label in ("THERMAL-BOUND", "CPU-HIGH"):
         return CP_RED
-    if label == "CPU-BOUND":
+    if label in ("CPU-BOUND", "CPU-ACTIVE"):
         return CP_YELLOW
     if label == "GPU-BOUND":
         return CP_CYAN
@@ -726,7 +855,11 @@ def _draw_tui(
     interval_s: float,
     paused: bool,
     notice: str = "",
-) -> None:
+    proc_mode: str = "gpu+cpu",
+    sort_key: str = "vram",
+    sort_desc: bool = True,
+    display_apps: Optional[List[ComputeApp]] = None,
+) -> Tuple[int, int, int]:
     stdscr.erase()
     max_y, max_x = stdscr.getmaxyx()
     if max_y < 14 or max_x < 48:
@@ -735,7 +868,7 @@ def _draw_tui(
             _safe_add(stdscr, 2, 0, f"GPU Temp: {tel.temp_c} C | P-State: {tel.pstate}")
         _safe_add(stdscr, 4, 0, "Press 'q' to quit.")
         stdscr.refresh()
-        return
+        return (0, 0, 0)
 
     thresholds = (state or {}).get("thresholds") or {}
     release_t = float(thresholds.get("release_temp_c", 77))
@@ -773,7 +906,7 @@ def _draw_tui(
         _safe_add_clipped(stdscr, 4, 2, max_x - 2, err, curses.color_pair(CP_YELLOW))
         _safe_add_clipped(stdscr, max_y - 1, 1, max_x - 1, "[d] Diagnostics  [r] Retry  [q] Quit", dim_attr)
         stdscr.refresh()
-        return
+        return (0, 0, 0)
 
     assert tel is not None
     panel_left, panel_w = 1, max_x - 2
@@ -876,24 +1009,53 @@ def _draw_tui(
     else:
         _safe_add_clipped(stdscr, clk_top + 4, inner_left, inner_right, "Daemon offline — run: sudo systemctl enable --now gpu-throttle.service", curses.color_pair(CP_RED))
 
-    # 3. Active GPU Processes with CPU% & Bottleneck
+    # 3. Processes (GPU or GPU+CPU) with htop-style click/tap sorting
     proc_top = clk_top + clk_h
     proc_h = max(3, max_y - proc_top - 1)
     paused_set = set(int(p) for p in ((state or {}).get("paused_pids") or [])) if (state and active) else set()
-    _draw_box(stdscr, proc_top, panel_left, proc_h, panel_w, f"Active GPU Processes ({len(tel.apps)})", border_attr)
+    rows_to_show = display_apps if display_apps is not None else list(tel.apps)
+    mode_label = "GPU+CPU" if proc_mode == "gpu+cpu" else "GPU"
+    if panel_w >= 62:
+        box_title = f"Processes [{mode_label}] ({len(rows_to_show)}) — tap header to sort"
+    else:
+        box_title = f"Processes [{mode_label}] ({len(rows_to_show)})"
+    _draw_box(stdscr, proc_top, panel_left, proc_h, panel_w, box_title, border_attr)
     if proc_h >= 4:
-        _safe_add_clipped(stdscr, proc_top + 1, inner_left, inner_right, f"{'PID':>7} {'VRAM':>6} {'CPU%':>5}  {'BOTTLENECK':<13} {'STATE':<7} PROCESS", curses.A_BOLD | curses.color_pair(CP_CYAN))
+        arrow = "▼" if sort_desc else "▲"
+        hdr_base = curses.A_BOLD | curses.color_pair(CP_CYAN)
+        hdr_active = curses.A_REVERSE | curses.A_BOLD | curses.color_pair(CP_CYAN)
+        for key, label, col_off, col_w in PROC_COLUMNS:
+            text = f"{label}{arrow}" if key == sort_key else label
+            if key in ("pid", "vram", "cpu"):
+                cell = f"{text:>{col_w}}"
+            elif key == "name":
+                cell = text
+            else:
+                cell = f"{text:<{col_w}}"
+            _safe_add_clipped(
+                stdscr,
+                proc_top + 1,
+                inner_left + col_off,
+                inner_right,
+                cell,
+                hdr_active if key == sort_key else hdr_base,
+            )
         max_rows = proc_h - 3
-        if not tel.apps:
+        if not rows_to_show:
             if max_rows >= 1:
-                _safe_add_clipped(stdscr, proc_top + 2, inner_left, inner_right, "(no active GPU compute processes)", dim_attr)
+                empty_msg = "(no active GPU compute processes)" if proc_mode == "gpu" else "(no active processes)"
+                _safe_add_clipped(stdscr, proc_top + 2, inner_left, inner_right, empty_msg, dim_attr)
         else:
-            for idx, app in enumerate(tel.apps[:max_rows]):
+            for idx, app in enumerate(rows_to_show[:max_rows]):
                 row_y = proc_top + 2 + idx
+                vram_s = app.used_mem_mib if app.source == "GPU" else "CPU"
                 cpu_s = f"{app.cpu_pct:4.0f}%" if app.cpu_pct is not None else "  N/A"
                 is_p = app.pid in paused_set
                 st_label = "PAUSED" if is_p else "RUN"
-                _safe_add_clipped(stdscr, row_y, inner_left, inner_right, f"{app.pid:>7} {app.used_mem_mib:>6} {cpu_s}  ")
+                vram_attr = curses.color_pair(CP_CYAN) if app.source == "GPU" else dim_attr
+                _safe_add_clipped(stdscr, row_y, inner_left, inner_right, f"{app.pid:>7} ")
+                _safe_add_clipped(stdscr, row_y, inner_left + 8, inner_right, f"{vram_s:>6}", vram_attr)
+                _safe_add_clipped(stdscr, row_y, inner_left + 15, inner_right, f"{cpu_s:>5}")
                 _safe_add_clipped(stdscr, row_y, inner_left + 22, inner_right, f"{app.bottleneck:<13}", curses.color_pair(_bottleneck_pair(app.bottleneck)) | curses.A_BOLD)
                 _safe_add_clipped(stdscr, row_y, inner_left + 36, inner_right, f"{st_label:<7}", curses.color_pair(CP_RED if is_p else CP_GREEN) | curses.A_BOLD)
                 _safe_add_clipped(stdscr, row_y, inner_left + 44, inner_right, app.name)
@@ -902,15 +1064,16 @@ def _draw_tui(
     footer_attr = curses.color_pair(CP_HEADER)
     _safe_add(stdscr, max_y - 1, 0, " " * max_x, footer_attr)
     status_tag = "PAUSED" if paused else f"{interval_s:.1f}s"
-    left_keys = " [q]Quit [p]Pause [c]CPU [f]Profiles [d]Diag [+/-]Spd [r]Refresh"
+    left_keys = " [q]Quit [m]Mode [s]Sort [S]Rev [c]CPU [f]Prof [d]Diag [p]Pause [r]Ref"
     right_tag = f"{status_tag} "
     if max_x >= len(left_keys) + len(right_tag) + 1:
         _safe_add(stdscr, max_y - 1, 0, left_keys, footer_attr | curses.A_BOLD)
         _safe_add(stdscr, max_y - 1, max_x - len(right_tag), right_tag, footer_attr)
     else:
-        _safe_add_clipped(stdscr, max_y - 1, 0, max_x - len(right_tag) - 1, " [q]Q [c]CPU [f]Prof [d]Diag [r]R", footer_attr | curses.A_BOLD)
+        _safe_add_clipped(stdscr, max_y - 1, 0, max_x - len(right_tag) - 1, " [q]Q [m]M [s]S [c]CPU [d]D [f]F", footer_attr | curses.A_BOLD)
         _safe_add(stdscr, max_y - 1, max(0, max_x - len(right_tag)), right_tag, footer_attr)
     stdscr.refresh()
+    return (proc_top, proc_top + 1, inner_left)
 
 
 def _draw_diagnostics(stdscr: curses.window, checks: List[Dict]) -> None:
@@ -1005,16 +1168,24 @@ def run_tui(args: argparse.Namespace) -> int:
             pass
         stdscr.nodelay(True)
         stdscr.keypad(True)
+        try:
+            curses.mousemask(curses.BUTTON1_CLICKED | curses.BUTTON1_PRESSED)
+        except curses.error:
+            pass
         _init_colors()
 
         seeded_temps, seeded_curve = seed_history(max(10, args.history))
         history: Deque[int] = deque(seeded_temps, maxlen=max(10, args.history))
         curve: Deque[Tuple[float, Optional[int], bool, bool]] = deque(seeded_curve, maxlen=600)
         proc_prev: Dict[int, Tuple[int, float]] = {}
+        cpu_proc_prev: Dict[int, Tuple[int, float]] = {}
+        cpu_apps: List[ComputeApp] = []
         clk_tck = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
 
         interval = max(0.5, min(5.0, float(args.interval)))
         paused, view = False, "main"  # main | diag | profiles
+        proc_mode, sort_key, sort_desc = "gpu+cpu", "vram", True
+        proc_layout = (0, 0, 3)  # (proc_top, proc_header_y, inner_left)
         diag_checks: Optional[List[Dict]] = None
         profiles = load_profiles()
         prof_names = sorted(profiles)
@@ -1053,6 +1224,8 @@ def run_tui(args: argparse.Namespace) -> int:
                                     app.cpu_pct = round(max(0.0, 100.0 * (jf - pv[0]) / (clk_tck * (now - pv[1]))), 1)
                                 proc_prev[app.pid] = (jf, now)
                             app.bottleneck = classify_bottleneck(tel.gpu_util_pct, app.cpu_pct, tel.sw_thermal_active, tel.hw_thermal_active, dmode)
+                        gpu_pids = {app.pid for app in tel.apps}
+                        cpu_apps = _scan_cpu_processes(cpu_proc_prev, now, clk_tck, gpu_pids, limit=25)
                     except Exception as exc:
                         err = str(exc)
                         state, active = load_daemon_state(args.state_file)
@@ -1061,7 +1234,16 @@ def run_tui(args: argparse.Namespace) -> int:
 
                 if dirty:
                     active_notice = notice_msg if time.monotonic() < notice_until else ""
-                    _draw_tui(stdscr, tel, err, state, active, history, analyze_thermal_paste(list(curve)), interval, paused, active_notice)
+                    paused_set = set(int(p) for p in ((state or {}).get("paused_pids") or [])) if (state and active) else set()
+                    combined = list(tel.apps) if tel else []
+                    if proc_mode == "gpu+cpu":
+                        combined.extend(cpu_apps)
+                    display_apps = sort_processes(combined, sort_key=sort_key, reverse=sort_desc, paused_pids=paused_set)
+                    proc_layout = _draw_tui(
+                        stdscr, tel, err, state, active, history,
+                        analyze_thermal_paste(list(curve)), interval, paused, active_notice,
+                        proc_mode=proc_mode, sort_key=sort_key, sort_desc=sort_desc, display_apps=display_apps,
+                    )
                     dirty = False
 
             try:
@@ -1131,6 +1313,38 @@ def run_tui(args: argparse.Namespace) -> int:
                         except ValueError:
                             prof_msg = "Invalid number entered."
                     dirty = True
+            elif ch == curses.KEY_MOUSE and view == "main":
+                try:
+                    _mid, mx, my, _mz, bstate = curses.getmouse()
+                except curses.error:
+                    continue
+                if bstate & (curses.BUTTON1_CLICKED | curses.BUTTON1_PRESSED):
+                    proc_top_y, proc_hdr_y, p_inner_left = proc_layout
+                    if my == proc_hdr_y and proc_hdr_y > 0:
+                        col = column_at_x(mx, p_inner_left)
+                        if col:
+                            if col == sort_key:
+                                sort_desc = not sort_desc
+                            else:
+                                sort_key = col
+                                sort_desc = col in ("vram", "cpu")
+                            dirty = True
+                    elif my == proc_top_y and proc_top_y > 0:
+                        proc_mode = "gpu" if proc_mode == "gpu+cpu" else "gpu+cpu"
+                        dirty = True
+            elif ch in (ord("m"), ord("M")) and view == "main":
+                proc_mode = "gpu" if proc_mode == "gpu+cpu" else "gpu+cpu"
+                notice_msg = f"Process view: {'GPU+CPU' if proc_mode == 'gpu+cpu' else 'GPU only'}"
+                notice_until = time.monotonic() + 2.5
+                dirty = True
+            elif ch == ord("s") and view == "main":
+                nxt = (PROC_SORT_ORDER.index(sort_key) + 1) % len(PROC_SORT_ORDER) if sort_key in PROC_SORT_ORDER else 0
+                sort_key = PROC_SORT_ORDER[nxt]
+                sort_desc = sort_key in ("vram", "cpu")
+                dirty = True
+            elif ch in (ord("S"), ord("i"), ord("I")) and view == "main":
+                sort_desc = not sort_desc
+                dirty = True
             elif ch in (ord("p"), ord("P"), ord(" ")) and view == "main":
                 paused = not paused
                 dirty = True

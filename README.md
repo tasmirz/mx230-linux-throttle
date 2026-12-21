@@ -1,6 +1,6 @@
 # mx230-linux-throttle
 
-[![Version](https://img.shields.io/badge/version-0.6.0-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.7.0-blue.svg)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Python >= 3.9](https://img.shields.io/badge/python-%3E%3D3.9-brightgreen.svg)](pyproject.toml)
 [![Zero pip deps](https://img.shields.io/badge/dependencies-zero%20pip%20deps-orange.svg)](#requirements--dependencies)
@@ -30,6 +30,7 @@ make monitor           # Launch live curses TUI monitor
 make status            # Show service status, logs, and telemetry snapshot
 make uninstall         # Universal uninstall (auto-detects packaged & manual)
 make uninstall-purge   # Remove everything including configs, logs, and state
+make reinstall-pkg     # Uninstall old install & reinstall as native distro package
 make test              # Run unit tests and shell syntax checks
 ```
 
@@ -75,7 +76,7 @@ sudo systemctl enable --now gpu-throttle.service
 ### Debian / Ubuntu / Pop!_OS / Linux Mint (`.deb`)
 ```bash
 # Install release .deb directly:
-sudo apt install ./mx230-linux-throttle_0.6.0_all.deb
+sudo apt install ./mx230-linux-throttle_0.7.0_all.deb
 sudo systemctl enable --now gpu-throttle.service
 
 # Or build locally:
@@ -84,7 +85,7 @@ make deb
 
 ### Fedora / RHEL / Rocky / Alma / openSUSE (`.spec`)
 ```bash
-rpmbuild -ta mx230-linux-throttle-0.6.0.tar.gz   # or build with packaging/rpm/mx230-linux-throttle.spec
+rpmbuild -ta mx230-linux-throttle-0.7.0.tar.gz   # or build with packaging/rpm/mx230-linux-throttle.spec
 sudo dnf install ~/rpmbuild/RPMS/noarch/mx230-linux-throttle-*.rpm
 sudo systemctl enable --now gpu-throttle.service
 ```
@@ -146,6 +147,8 @@ gpu-throttle-monitor --doctor --json
 
 ### TUI Hotkeys
 - `q` / `Esc`: Quit (or close overlay)
+- `m`: Toggle process list between **`GPU+CPU`** and **`GPU`** only (or click the process box title)
+- `s` / `S` (or click/tap column header): Cycle / reverse sort column (`PID`, `VRAM`, `CPU%`, `BOTTLENECK`, `STATE`, `PROCESS`) like `htop`
 - `p` / `Space`: Pause / resume polling
 - `c`: Toggle **optional CPU thermal throttling** live (off by default)
 - `f`: Open **Thermal Profiles** menu (`Up/Down`, `Enter` activate, `n` create custom profile)
@@ -175,6 +178,8 @@ It prefers `intel_pstate` (`max_perf_pct`, `no_turbo`) with a generic `cpufreq` 
 ./scripts/uninstall.sh --auto --dry-run   # preview what will be removed
 ./scripts/uninstall.sh                    # auto-detect pacman/apt/rpm/pip + systemd/OpenRC/manual
 ./scripts/uninstall.sh --purge --yes      # remove everything including configs/logs/state
+./scripts/reinstall_package.sh            # uninstall old install & reinstall as native package
+./scripts/reinstall_package.sh --enable-cpu  # same, and enable optional CPU throttling
 ```
 
 ## Versioning & Releases
@@ -182,8 +187,8 @@ It prefers `intel_pstate` (`max_perf_pct`, `no_turbo`) with a generic `cpufreq` 
 Follows [Semantic Versioning](https://semver.org/) across `VERSION`, `pyproject.toml`, `src/*.py`, `packaging/arch/PKGBUILD`, `.SRCINFO`, `packaging/rpm/mx230-linux-throttle.spec`, `flake.nix`, and `CHANGELOG.md`.
 
 ```bash
-./scripts/release.sh 0.6.0 --dry-run
-./scripts/release.sh 0.6.0
+./scripts/release.sh 0.7.0 --dry-run
+./scripts/release.sh 0.7.0
 ```
 
 ## Running Tests
