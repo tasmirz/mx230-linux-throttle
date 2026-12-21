@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-21
+
+### Added
+- **Load–temp curve & thermal paste wear detector (`analyze_thermal_paste`)**:
+  - Tracks `(temp_c, gpu_util_pct, sw_thermal, hw_thermal)` buckets (`idle <=10%`, `light 10–45%`, `heavy >45%`), regression slope (`°C / +10% util`), and thermal throttle ratio.
+  - Flags `CHECK_COOLING` and `PASTE_DEGRADED` warnings automatically inside the TUI, `state.json`, and `--doctor` diagnostics.
+- **Per-process CPU% & bottleneck detection (`classify_bottleneck`)**:
+  - Tracks `/proc/<pid>/stat` CPU% deltas and classifies each active GPU compute process as `THERMAL-BOUND`, `GPU-BOUND`, `CPU-BOUND`, `BALANCED`, or `IDLE/WAIT` (color-coded in the TUI table).
+- **Custom profiles (config + live TUI `[f]` menu)**:
+  - 4 built-in profiles (`balanced`, `silent`, `performance`, `training`) plus custom `[profile:<name>]` sections in `gpu-throttle.conf` or `~/.config/gpu-throttle/profiles.conf`.
+  - Live profile hot-reload without restarting the daemon via `active_profile` control file and `SIGHUP`.
+  - Interactive `[f]` Profiles overlay in `gpu-throttle-monitor` (`Up/Down` select, `Enter` activate, `n` create/save custom profile).
+  - `--profile <name>` and `--list-profiles` CLI flags.
+- **Single-user / multi-user optimization**:
+  - `--user-mode` / `mode=single-user` scopes `SIGSTOP`/`SIGCONT` strictly to PIDs owned by the current UID (`0600` state file).
+  - System `mode=multi-user` writes world-readable `state.json` (`0644`) so non-root users can run `gpu-throttle-monitor`.
+- **Universal easy uninstaller (`scripts/uninstall.sh`)**:
+  - Auto-detects and removes packaged (`pacman`, `dpkg`/`apt`, `rpm`, `pip`) and non-packaged (system/user `systemd`, OpenRC, `/usr/local/bin`, `~/.local/bin`) installs, always resetting GPU clocks.
+- Added `tests/test_features_v04.py`.
+
 ## [0.3.0] - 2026-12-21
 
 ### Added

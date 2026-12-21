@@ -1,6 +1,6 @@
 # mx230-linux-throttle
 
-[![Version](https://img.shields.io/badge/version-0.3.0-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.4.0-blue.svg)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Python >= 3.9](https://img.shields.io/badge/python-%3E%3D3.9-brightgreen.svg)](pyproject.toml)
 [![Zero pip deps](https://img.shields.io/badge/dependencies-zero%20pip%20deps-orange.svg)](#requirements--dependencies)
@@ -49,7 +49,7 @@ sudo systemctl enable --now gpu-throttle.service
 ### Debian / Ubuntu / Pop!_OS / Linux Mint (`.deb`)
 ```bash
 # Install release .deb directly:
-sudo apt install ./mx230-linux-throttle_0.3.0_all.deb
+sudo apt install ./mx230-linux-throttle_0.4.0_all.deb
 sudo systemctl enable --now gpu-throttle.service
 
 # Or build locally:
@@ -58,7 +58,7 @@ make deb
 
 ### Fedora / RHEL / Rocky / Alma / openSUSE (`.spec`)
 ```bash
-rpmbuild -ta mx230-linux-throttle-0.3.0.tar.gz   # or build with packaging/rpm/mx230-linux-throttle.spec
+rpmbuild -ta mx230-linux-throttle-0.4.0.tar.gz   # or build with packaging/rpm/mx230-linux-throttle.spec
 sudo dnf install ~/rpmbuild/RPMS/noarch/mx230-linux-throttle-*.rpm
 sudo systemctl enable --now gpu-throttle.service
 ```
@@ -83,11 +83,11 @@ mx230-throttle.nixosModules.default
 
 ### Generic Linux (Installer Script / `make` / `pip`)
 ```bash
-# Systemd (root, hardware clock clamping)
-sudo ./scripts/install.sh --system
+# Multi-user system mode (root, hardware clock clamping, world-readable state.json)
+sudo ./scripts/install.sh --system      # alias: --multi-user
 
-# Systemd user service (no root, SIGSTOP/SIGCONT fallback)
-./scripts/install.sh --user
+# Single-user mode (no root, UID-scoped SIGSTOP/SIGCONT fallback)
+./scripts/install.sh --user             # alias: --single-user
 
 # Standard Makefile (supports PREFIX, DESTDIR, SYSCONFDIR, UNITDIR)
 sudo make install
@@ -117,18 +117,27 @@ gpu-throttle-monitor --doctor --json
 ```
 
 ### TUI Hotkeys
-- `q` / `Esc`: Quit (or close Diagnostics view)
+- `q` / `Esc`: Quit (or close overlay)
 - `p` / `Space`: Pause / resume polling
-- `d`: Toggle **Backend & System Diagnostics** view
+- `f`: Open **Thermal Profiles** menu (`Up/Down`, `Enter` activate, `n` create custom profile)
+- `d`: Toggle **Backend & System Diagnostics** view (includes load–temp paste curve)
 - `+` / `-`: Adjust refresh interval (`0.5s – 5.0s`)
 - `r`: Force immediate refresh / re-run diagnostics
 
-## Uninstall
+### Profiles (CLI & Config)
+Built-in profiles: `balanced`, `silent`, `performance`, `training`.
+```bash
+gpu-throttle-daemon --list-profiles
+gpu-throttle-daemon --config config/gpu-throttle.conf --profile silent --dry-run --once
+```
+Add custom `[profile:my_profile]` sections in `/etc/gpu-throttle/gpu-throttle.conf` or `~/.config/gpu-throttle/profiles.conf`, or press **`f` → `n`** inside `gpu-throttle-monitor`.
+
+## Easy Universal Uninstall (Packaged & Non-Packaged)
 
 ```bash
-sudo ./scripts/uninstall.sh --system         # keep config & logs
-sudo ./scripts/uninstall.sh --system --purge # remove everything
-./scripts/uninstall.sh --user --purge        # user mode
+./scripts/uninstall.sh --auto --dry-run   # preview what will be removed
+./scripts/uninstall.sh                    # auto-detect pacman/apt/rpm/pip + systemd/OpenRC/manual
+./scripts/uninstall.sh --purge --yes      # remove everything including configs/logs/state
 ```
 
 ## Versioning & Releases

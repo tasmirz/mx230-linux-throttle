@@ -1,18 +1,24 @@
 #!/usr/bin/env python3
 """Thermal throttling daemon for NVIDIA GeForce MX230 (pure Python stdlib).
 
-Starts ramping graphics clocks down at 80 C, applies hard clock clamp +
-memory clamp + compute process duty-cycling at 90 C, and pauses non-protected
-GPU compute processes at >= 94 C with hysteresis. Falls back smoothly to
-progressive SIGSTOP/SIGCONT duty-cycling if clock locking is unavailable
-(for example when running unprivileged via the user systemd unit).
+Features:
+- Auto-discovers supported MX230 graphics & memory clocks via nvidia-smi.
+- 4-stage hysteresis controller with named built-in & custom profiles.
+- Live profile hot-reload via active_profile control file and SIGHUP.
+- Load-temp curve & thermal paste degradation analyzer.
+- Per-process CPU% & CPU/GPU/Thermal bottleneck classification.
+- Optimized multi-user (system) & single-user (XDG, UID-scoped) modes.
+- Full --doctor backend, driver, and nvidia-smi diagnostics.
+- Automatic SIGSTOP/SIGCONT duty-cycle fallback when unprivileged.
 """
 
 from __future__ import annotations
 
 import argparse
 import atexit
+from collections import deque
 import configparser
+import copy
 import csv
 import dataclasses
 import datetime as dt
@@ -25,10 +31,10 @@ import signal
 import subprocess
 import sys
 import time
-from typing import Callable, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Callable, Deque, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 LOG = logging.getLogger("gpu-throttle")
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 MODE_NORMAL = "NORMAL"
 MODE_THROTTLING = "THROTTLING"
@@ -51,9 +57,74 @@ DEFAULT_PROTECTED = (
     "gdm",
 )
 
+BUILTIN_PROFILES: Dict[str, Dict[str, float]] = {
+    "balanced": {
+        "release_temp_c": 77.0,
+        "start_temp_c": 80.0,
+        "hard_temp_c": 90.0,
+        "critical_temp_c": 94.0,
+        "critical_release_temp_c": 86.0,
+        "start_cap_mhz": 1500,
+        "hard_cap_mhz": 600,
+        "critical_cap_mhz": 300,
+    },
+    "silent": {
+        "release_temp_c": 68.0,
+        "start_temp_c": 72.0,
+        "hard_temp_c": 82.0,
+        "critical_temp_c": 88.0,
+        "critical_release_temp_c": 80.0,
+        "start_cap_mhz": 1200,
+        "hard_cap_mhz": 450,
+        "critical_cap_mhz": 250,
+    },
+    "performance": {
+        "release_temp_c": 82.0,
+        "start_temp_c": 85.0,
+        "hard_temp_c": 92.0,
+        "critical_temp_c": 95.0,
+        "critical_release_temp_c": 88.0,
+        "start_cap_mhz": 1700,
+        "hard_cap_mhz": 800,
+        "critical_cap_mhz": 400,
+    },
+    "training": {
+        "release_temp_c": 74.0,
+        "start_temp_c": 78.0,
+        "hard_temp_c": 87.0,
+        "critical_temp_c": 92.0,
+        "critical_release_temp_c": 84.0,
+        "start_cap_mhz": 1400,
+        "hard_cap_mhz": 550,
+        "critical_cap_mhz": 300,
+    },
+}
+
+PROFILE_FLOAT_KEYS = (
+    "release_temp_c",
+    "start_temp_c",
+    "hard_temp_c",
+    "critical_temp_c",
+    "critical_release_temp_c",
+)
+PROFILE_INT_KEYS = ("start_cap_mhz", "hard_cap_mhz", "critical_cap_mhz")
+
+QUERY_FIELDS = (
+    "name,temperature.gpu,pstate,"
+    "clocks.current.graphics,clocks.max.graphics,"
+    "clocks.current.memory,clocks.max.memory,"
+    "clocks_event_reasons.sw_thermal_slowdown,"
+    "clocks_event_reasons.hw_thermal_slowdown,"
+    "clocks_event_reasons.sw_power_cap,"
+    "utilization.gpu,utilization.memory"
+)
+
 
 @dataclasses.dataclass
 class Config:
+    active_profile: str = "balanced"
+    mode: str = "auto"  # auto | single-user | multi-user
+
     start_temp_c: float = 80.0
     hard_temp_c: float = 90.0
     critical_temp_c: float = 94.0
@@ -79,6 +150,9 @@ class Config:
 
     state_file: Path = Path("/run/gpu-throttle/state.json")
     history_csv: Path = Path("/var/log/gpu-throttle/history.csv")
+    active_profile_file: Optional[Path] = None
+    config_file: Optional[Path] = None
+    user_profiles_file: Optional[Path] = None
     max_history_rows: int = 10000
     log_level: str = "INFO"
 
@@ -88,6 +162,8 @@ class ComputeApp:
     pid: int
     name: str
     used_mem_mib: str = "N/A"
+    cpu_pct: Optional[float] = None
+    bottleneck: str = "IDLE/WAIT"
 
 
 @dataclasses.dataclass
@@ -104,6 +180,8 @@ class Telemetry:
     sw_thermal_active: bool
     hw_thermal_active: bool
     sw_power_cap_active: bool
+    gpu_util_pct: Optional[int] = None
+    mem_util_pct: Optional[int] = None
     apps: List[ComputeApp] = dataclasses.field(default_factory=list)
 
 
@@ -117,11 +195,91 @@ class Decision:
     reason: str
 
 
-def load_config(path: Optional[Path], user_mode: bool = False) -> Config:
+def default_user_profiles_path() -> Path:
+    xdg_cfg = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(xdg_cfg) / "gpu-throttle" / "profiles.conf"
+
+
+def load_profiles(
+    config_path: Optional[Path] = None,
+    user_profiles_path: Optional[Path] = None,
+) -> Dict[str, Dict[str, float]]:
+    """Return built-in profiles merged with any [profile:*] sections from config and user files."""
+    profiles: Dict[str, Dict[str, float]] = copy.deepcopy(BUILTIN_PROFILES)
+    candidates: List[Path] = []
+    if config_path is not None:
+        candidates.append(config_path)
+    if user_profiles_path is not None:
+        candidates.append(user_profiles_path)
+    else:
+        candidates.append(default_user_profiles_path())
+
+    for path in candidates:
+        if not path.is_file():
+            continue
+        parser = configparser.ConfigParser()
+        try:
+            parser.read(path, encoding="utf-8")
+        except configparser.Error:
+            continue
+        for sec in parser.sections():
+            if not sec.startswith("profile:"):
+                continue
+            name = sec.split(":", 1)[1].strip()
+            if not name:
+                continue
+            entry = dict(profiles.get(name, BUILTIN_PROFILES["balanced"]))
+            s = parser[sec]
+            for k in PROFILE_FLOAT_KEYS:
+                if s.get(k) is not None:
+                    try:
+                        entry[k] = s.getfloat(k)
+                    except ValueError:
+                        pass
+            for k in PROFILE_INT_KEYS:
+                if s.get(k) is not None:
+                    try:
+                        entry[k] = s.getint(k)
+                    except ValueError:
+                        pass
+            profiles[name] = entry
+    return profiles
+
+
+def apply_profile(cfg: Config, name: str, profiles: Dict[str, Dict[str, float]]) -> Config:
+    """Apply named profile overrides to cfg atomically, raising ValueError if unknown/invalid."""
+    if name not in profiles:
+        raise ValueError(f"Unknown profile '{name}'. Available: {', '.join(sorted(profiles))}")
+    data = profiles[name]
+    trial = dataclasses.replace(cfg, active_profile=name)
+    for k in PROFILE_FLOAT_KEYS:
+        if k in data:
+            setattr(trial, k, float(data[k]))
+    for k in PROFILE_INT_KEYS:
+        if k in data:
+            setattr(trial, k, int(round(data[k])))
+    issues = validate_config(trial)
+    if issues:
+        raise ValueError(f"Invalid profile '{name}': {'; '.join(issues)}")
+    for k in PROFILE_FLOAT_KEYS + PROFILE_INT_KEYS:
+        setattr(cfg, k, getattr(trial, k))
+    cfg.active_profile = name
+    return cfg
+
+
+def load_config(path: Optional[Path], user_mode: bool = False, profile_override: Optional[str] = None) -> Config:
     cfg = Config()
+    cfg.config_file = path
+    cfg.user_profiles_file = default_user_profiles_path()
+
     if path is not None and path.is_file():
         parser = configparser.ConfigParser()
         parser.read(path, encoding="utf-8")
+
+        if parser.has_section("general"):
+            s = parser["general"]
+            cfg.active_profile = s.get("active_profile", cfg.active_profile).strip() or cfg.active_profile
+            cfg.mode = s.get("mode", cfg.mode).strip().lower() or cfg.mode
 
         if parser.has_section("thermal"):
             s = parser["thermal"]
@@ -166,12 +324,29 @@ def load_config(path: Optional[Path], user_mode: bool = False) -> Config:
             cfg.log_level = s.get("log_level", cfg.log_level).strip().upper()
 
     if user_mode:
+        if cfg.mode == "auto":
+            cfg.mode = "single-user"
         xdg_runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/tmp/gpu-throttle-{os.getuid()}"
         xdg_state = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
         if str(cfg.state_file).startswith("/run/"):
             cfg.state_file = Path(xdg_runtime) / "gpu-throttle" / "state.json"
         if str(cfg.history_csv).startswith("/var/log/"):
             cfg.history_csv = Path(xdg_state) / "gpu-throttle" / "history.csv"
+    elif cfg.mode == "auto":
+        cfg.mode = "multi-user" if os.geteuid() == 0 else "single-user"
+
+    if cfg.active_profile_file is None:
+        cfg.active_profile_file = cfg.state_file.parent / "active_profile"
+
+    profiles = load_profiles(cfg.config_file, cfg.user_profiles_file)
+    chosen = profile_override or cfg.active_profile
+    if chosen in profiles:
+        try:
+            apply_profile(cfg, chosen, profiles)
+        except ValueError as exc:
+            LOG.warning("Ignoring profile '%s': %s", chosen, exc)
+    elif profile_override is not None:
+        raise ValueError(f"Unknown profile '{profile_override}'. Available: {', '.join(sorted(profiles))}")
 
     return cfg
 
@@ -199,7 +374,6 @@ def _run_cmd(cmd: Sequence[str], timeout: float = 5.0) -> subprocess.CompletedPr
 
 
 def query_supported_clocks(gpu_index: int = 0) -> Tuple[List[int], List[int]]:
-    """Return sorted unique (graphics_mhz_list, memory_mhz_list) from nvidia-smi."""
     res = _run_cmd(
         ["nvidia-smi", "-i", str(gpu_index), "--query-supported-clocks=gr,mem", "--format=csv,noheader,nounits"]
     )
@@ -228,11 +402,137 @@ def read_cpu_package_temp() -> Optional[int]:
             if label in ("x86_pkg_temp", "Tctl", "k10temp"):
                 raw = (ttype.parent / "temp").read_text(encoding="utf-8").strip()
                 temps.append(int(raw) // 1000)
-        except OSError:
-            continue
-        except ValueError:
+        except (OSError, ValueError):
             continue
     return max(temps) if temps else None
+
+
+def _process_uid(pid: int) -> Optional[int]:
+    try:
+        for line in Path(f"/proc/{pid}/status").read_text(encoding="utf-8").splitlines():
+            if line.startswith("Uid:"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    return int(parts[1])
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _read_proc_jiffies(pid: int) -> Optional[int]:
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        end = raw.rfind(")")
+        if end == -1:
+            return None
+        fields = raw[end + 2 :].split()
+        # utime = index 11, stime = index 12 after comm field
+        return int(fields[11]) + int(fields[12])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def classify_bottleneck(
+    gpu_util_pct: Optional[int],
+    cpu_pct: Optional[float],
+    sw_thermal_active: bool,
+    hw_thermal_active: bool,
+    daemon_mode: str = MODE_NORMAL,
+) -> str:
+    """Classify the primary bottleneck for an active GPU compute process."""
+    if sw_thermal_active or hw_thermal_active or daemon_mode != MODE_NORMAL:
+        return "THERMAL-BOUND"
+    g = float(gpu_util_pct) if gpu_util_pct is not None else 0.0
+    c = float(cpu_pct) if cpu_pct is not None else 0.0
+    if g >= 85.0 and c < 85.0:
+        return "GPU-BOUND"
+    if g < 55.0 and c >= 80.0:
+        return "CPU-BOUND"
+    if g >= 55.0 and c >= 50.0:
+        return "BALANCED"
+    return "IDLE/WAIT"
+
+
+def analyze_thermal_paste(samples: Sequence[Tuple[float, Optional[int], bool, bool]]) -> Dict:
+    """Analyze (temp_c, gpu_util_pct, sw_thermal, hw_thermal) curve for paste/cooling wear."""
+    valid = [(float(t), int(u), bool(sw), bool(hw)) for t, u, sw, hw in samples if u is not None]
+    if len(valid) < 10:
+        return {
+            "status": "COLLECTING",
+            "samples": len(valid),
+            "idle_avg_c": None,
+            "light_avg_c": None,
+            "heavy_avg_c": None,
+            "slope_c_per_10pct": None,
+            "throttle_ratio": 0.0,
+            "warning": "",
+        }
+
+    idle = [t for t, u, _, _ in valid if u <= 10]
+    light = [t for t, u, _, _ in valid if 10 < u <= 45]
+    heavy = [t for t, u, _, _ in valid if u > 45]
+    throttle_ratio = sum(1 for _, _, sw, hw in valid if sw or hw) / len(valid)
+
+    avg = lambda xs: round(sum(xs) / len(xs), 1) if xs else None  # noqa: E731
+    idle_avg = avg(idle)
+    light_avg = avg(light)
+    heavy_avg = avg(heavy)
+
+    # Linear regression slope (deg C per +10% GPU util)
+    xs = [float(u) for _, u, _, _ in valid]
+    ys = [t for t, _, _, _ in valid]
+    mx = sum(xs) / len(xs)
+    my = sum(ys) / len(ys)
+    denom = sum((x - mx) ** 2 for x in xs)
+    slope = round(10.0 * sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / denom, 2) if denom > 1.0 else None
+
+    if (
+        (idle_avg is not None and idle_avg >= 70.0)
+        or (light_avg is not None and light_avg >= 84.0)
+        or (heavy_avg is not None and heavy_avg >= 93.0 and throttle_ratio >= 0.4)
+    ):
+        status = "PASTE_DEGRADED"
+        warning = "Thermal paste likely worn or heatsink/fan obstructed — consider repasting & cleaning dust"
+    elif (
+        (idle_avg is not None and idle_avg >= 62.0)
+        or (light_avg is not None and light_avg >= 78.0)
+        or (heavy_avg is not None and heavy_avg >= 90.0)
+    ):
+        status = "CHECK_COOLING"
+        warning = "Elevated load-temp curve — check fan airflow and monitor thermal paste"
+    else:
+        status = "HEALTHY"
+        warning = ""
+
+    return {
+        "status": status,
+        "samples": len(valid),
+        "idle_avg_c": idle_avg,
+        "light_avg_c": light_avg,
+        "heavy_avg_c": heavy_avg,
+        "slope_c_per_10pct": slope,
+        "throttle_ratio": round(throttle_ratio, 3),
+        "warning": warning,
+    }
+
+
+def load_history_curve_samples(history_csv: Path, limit: int = 600) -> List[Tuple[float, Optional[int], bool, bool]]:
+    if not history_csv.is_file():
+        return []
+    out: List[Tuple[float, Optional[int], bool, bool]] = []
+    try:
+        with history_csv.open("r", encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+        for row in rows[-limit:]:
+            t = _parse_int(row.get("temp_c", ""))
+            u = _parse_int(row.get("gpu_util_pct", ""))
+            sw = str(row.get("sw_thermal", "")).strip().lower() in ("1", "true", "yes")
+            hw = str(row.get("hw_thermal", "")).strip().lower() in ("1", "true", "yes")
+            if t is not None and u is not None:
+                out.append((float(t), u, sw, hw))
+    except OSError:
+        return []
+    return out
 
 
 def classify_nvidia_smi_error(
@@ -290,7 +590,6 @@ def classify_nvidia_smi_error(
 
 
 def validate_config(cfg: Config) -> List[str]:
-    """Return a list of configuration errors (empty if valid)."""
     issues: List[str] = []
     if not (cfg.release_temp_c < cfg.start_temp_c < cfg.hard_temp_c < cfg.critical_temp_c):
         issues.append(
@@ -323,7 +622,6 @@ def _detect_nvidia_pci() -> int:
 
 
 def _detect_kernel_drivers() -> Tuple[bool, bool]:
-    """Return (nvidia_loaded, nouveau_loaded) from /proc/modules."""
     try:
         mods = {
             line.split()[0]
@@ -354,14 +652,12 @@ def run_diagnostics(
     drivers_fn: Callable[[], Tuple[bool, bool]] = _detect_kernel_drivers,
     geteuid_fn: Callable[[], int] = os.geteuid,
 ) -> List[dict]:
-    """Run comprehensive backend, driver, hardware, config, and daemon diagnostics."""
     idx = cfg.gpu_index if gpu_index is None else gpu_index
     checks: List[dict] = []
 
     def add(name: str, status: str, detail: str, hint: str = "") -> None:
         checks.append({"name": name, "status": status, "detail": detail, "hint": hint})
 
-    # 1. Python & curses
     py_ok = sys.version_info >= (3, 9)
     add(
         "Python runtime",
@@ -375,18 +671,16 @@ def run_diagnostics(
     except ImportError as exc:
         add("curses TUI module", "WARN", str(exc), "Install ncurses (Arch: ncurses, Debian/Ubuntu: libncursesw6).")
 
-    # 2. Config sanity
     cfg_issues = validate_config(cfg)
     add(
         "Configuration",
         "OK" if not cfg_issues else "FAIL",
-        f"release={cfg.release_temp_c:.0f} start={cfg.start_temp_c:.0f} hard={cfg.hard_temp_c:.0f} crit={cfg.critical_temp_c:.0f} C"
+        f"profile={cfg.active_profile} mode={cfg.mode} {cfg.release_temp_c:.0f}/{cfg.start_temp_c:.0f}/{cfg.hard_temp_c:.0f}/{cfg.critical_temp_c:.0f} C"
         if not cfg_issues
         else "; ".join(cfg_issues),
         "" if not cfg_issues else "Fix thresholds/clock caps in gpu-throttle.conf.",
     )
 
-    # 3. NVIDIA PCI device
     pci_n = pci_count_fn()
     add(
         "NVIDIA PCI hardware",
@@ -395,7 +689,6 @@ def run_diagnostics(
         "" if pci_n > 0 else "Check BIOS/hybrid GPU switch (Optimus/bbswitch/envycontrol/supergfxctl).",
     )
 
-    # 4. Kernel driver
     nv_loaded, nouveau_loaded = drivers_fn()
     if nv_loaded:
         add("Kernel driver", "OK", "proprietary 'nvidia' kernel module loaded")
@@ -414,7 +707,6 @@ def run_diagnostics(
             "Load driver ('sudo modprobe nvidia') or reinstall NVIDIA driver / DKMS package.",
         )
 
-    # 5. nvidia-smi binary & telemetry schema
     smi_path = which_fn("nvidia-smi")
     if not smi_path:
         code, summary, hint = classify_nvidia_smi_error(127, "", "", binary_path=None)
@@ -423,17 +715,9 @@ def run_diagnostics(
         add("Supported clocks", "FAIL", "skipped (nvidia-smi missing)", hint)
     else:
         add("nvidia-smi binary", "OK", smi_path)
-        query = (
-            "name,temperature.gpu,pstate,"
-            "clocks.current.graphics,clocks.max.graphics,"
-            "clocks.current.memory,clocks.max.memory,"
-            "clocks_event_reasons.sw_thermal_slowdown,"
-            "clocks_event_reasons.hw_thermal_slowdown,"
-            "clocks_event_reasons.sw_power_cap"
-        )
         try:
             res = cmd_runner(
-                [smi_path, "-i", str(idx), f"--query-gpu={query}", "--format=csv,noheader,nounits"]
+                [smi_path, "-i", str(idx), f"--query-gpu={QUERY_FIELDS}", "--format=csv,noheader,nounits"]
             )
             parts = [p.strip() for p in res.stdout.strip().splitlines()[0].split(",")] if res.stdout.strip() else []
             temp = _parse_int(parts[1]) if len(parts) >= 2 else None
@@ -441,16 +725,16 @@ def run_diagnostics(
                 code, summary, hint = classify_nvidia_smi_error(res.returncode, res.stdout, res.stderr, smi_path)
                 add("Telemetry query", "FAIL", f"{code}: {summary}", hint)
             else:
+                util_s = f" | util {parts[10]}%" if len(parts) >= 11 else ""
                 add(
                     "Telemetry query",
                     "OK",
-                    f"{parts[0]} | {temp} C | {parts[2]} | GR {parts[3]}/{parts[4]} MHz | MEM {parts[5]}/{parts[6]} MHz",
+                    f"{parts[0]} | {temp} C | {parts[2]} | GR {parts[3]}/{parts[4]} MHz{util_s}",
                 )
         except subprocess.TimeoutExpired:
             code, summary, hint = classify_nvidia_smi_error(None, "", "", smi_path)
             add("Telemetry query", "FAIL", f"{code}: {summary}", hint)
 
-        # Supported clocks
         try:
             cres = cmd_runner(
                 [smi_path, "-i", str(idx), "--query-supported-clocks=gr,mem", "--format=csv,noheader,nounits"]
@@ -472,23 +756,12 @@ def run_diagnostics(
                         f"GR {len(gr_vals)} steps ({min(gr_vals)}-{max(gr_vals)} MHz), MEM {sorted(mem_vals)}",
                     )
                 else:
-                    add(
-                        "Supported clocks",
-                        "WARN",
-                        "nvidia-smi returned no parseable clock table",
-                        "Daemon will fall back to SIGSTOP/SIGCONT duty-cycling if -lgc fails.",
-                    )
+                    add("Supported clocks", "WARN", "nvidia-smi returned no parseable clock table", "Fallback duty-cycling will be used.")
             else:
-                add(
-                    "Supported clocks",
-                    "WARN",
-                    "clock table query unavailable",
-                    "Daemon will fall back to SIGSTOP/SIGCONT duty-cycling if clock locking is unsupported.",
-                )
+                add("Supported clocks", "WARN", "clock table query unavailable", "Fallback duty-cycling will be used.")
         except subprocess.TimeoutExpired:
             add("Supported clocks", "FAIL", "clock table query timed out", "Check driver health / reboot.")
 
-    # 6. Privileges for clock locking
     euid = geteuid_fn()
     add(
         "Clock-clamp privileges",
@@ -497,7 +770,6 @@ def run_diagnostics(
         "" if euid == 0 else "Use system service (sudo ./scripts/install.sh --system) for hardware clock clamping; user mode uses SIGSTOP/SIGCONT fallback.",
     )
 
-    # 7. CPU thermal sensor
     cpu_t = read_cpu_package_temp()
     add(
         "CPU thermal sensor",
@@ -506,7 +778,14 @@ def run_diagnostics(
         "" if cpu_t is not None else "Optional; GPU monitoring and throttling still work normally.",
     )
 
-    # 8. Daemon state & duplicate service check
+    paste = analyze_thermal_paste(load_history_curve_samples(cfg.history_csv))
+    p_st = "OK" if paste["status"] in ("HEALTHY", "COLLECTING") else "WARN"
+    p_detail = (
+        f"{paste['status']} (samples={paste['samples']}, idle={paste['idle_avg_c']}C, "
+        f"light={paste['light_avg_c']}C, heavy={paste['heavy_avg_c']}C)"
+    )
+    add("Thermal paste curve", p_st, p_detail, paste.get("warning", ""))
+
     sys_active = _check_service_active("gpu-throttle.service", user=False)
     usr_active = _check_service_active("gpu-throttle-user.service", user=True)
     if sys_active and usr_active:
@@ -548,12 +827,10 @@ def print_diagnostics(checks: List[dict], as_json: bool = False) -> int:
     else:
         print(f"=== GPU-Throttle Diagnostics (v{__version__}) ===")
         for c in checks:
-            tag = f"[{c['status']:<4}]"
-            print(f"  {tag} {c['name']:<24} {c['detail']}")
+            print(f"  [{c['status']:<4}] {c['name']:<24} {c['detail']}")
             if c.get("hint"):
                 print(f"         -> Hint: {c['hint']}")
-        overall = "FAIL" if has_fail else ("WARN" if has_warn else "OK")
-        print(f"\nOverall: {overall}")
+        print(f"\nOverall: {'FAIL' if has_fail else ('WARN' if has_warn else 'OK')}")
     return 1 if has_fail else 0
 
 
@@ -562,17 +839,9 @@ def query_telemetry(gpu_index: int = 0) -> Telemetry:
     if not smi_path:
         code, summary, hint = classify_nvidia_smi_error(127, "", "", binary_path=None)
         raise RuntimeError(f"{code}: {summary}. {hint}")
-    query = (
-        "name,temperature.gpu,pstate,"
-        "clocks.current.graphics,clocks.max.graphics,"
-        "clocks.current.memory,clocks.max.memory,"
-        "clocks_event_reasons.sw_thermal_slowdown,"
-        "clocks_event_reasons.hw_thermal_slowdown,"
-        "clocks_event_reasons.sw_power_cap"
-    )
     try:
         res = _run_cmd(
-            [smi_path, "-i", str(gpu_index), f"--query-gpu={query}", "--format=csv,noheader,nounits"]
+            [smi_path, "-i", str(gpu_index), f"--query-gpu={QUERY_FIELDS}", "--format=csv,noheader,nounits"]
         )
     except subprocess.TimeoutExpired as exc:
         code, summary, hint = classify_nvidia_smi_error(None, "", "", smi_path)
@@ -591,10 +860,13 @@ def query_telemetry(gpu_index: int = 0) -> Telemetry:
         code, summary, hint = classify_nvidia_smi_error(res.returncode, res.stdout, res.stderr, smi_path)
         raise RuntimeError(f"{code}: {summary}. {hint}")
 
+    gpu_util = _parse_int(parts[10]) if len(parts) >= 11 else None
+    mem_util = _parse_int(parts[11]) if len(parts) >= 12 else None
+
     apps: List[ComputeApp] = []
     app_res = _run_cmd(
         [
-            "nvidia-smi",
+            smi_path,
             "-i",
             str(gpu_index),
             "--query-compute-apps=pid,process_name,used_memory",
@@ -626,12 +898,13 @@ def query_telemetry(gpu_index: int = 0) -> Telemetry:
         sw_thermal_active=parts[7].lower() == "active",
         hw_thermal_active=parts[8].lower() == "active",
         sw_power_cap_active=parts[9].lower() == "active",
+        gpu_util_pct=gpu_util,
+        mem_util_pct=mem_util,
         apps=apps,
     )
 
 
 def is_protected_process(proc_name: str, protected: Iterable[str]) -> bool:
-    """Return True if process basename/path matches any protected GUI/compositor entry."""
     base = os.path.basename(proc_name).lower()
     full = proc_name.lower()
     for entry in protected:
@@ -670,8 +943,6 @@ class ThermalController:
 
     def evaluate(self, temp_c: float, clock_clamp_available: bool = True) -> Decision:
         cfg = self.cfg
-
-        # Determine next state with hysteresis.
         if temp_c >= cfg.critical_temp_c:
             self.mode = MODE_CRITICAL
         elif self.mode == MODE_CRITICAL:
@@ -685,17 +956,9 @@ class ThermalController:
             self.mode = MODE_THROTTLING
         elif temp_c <= cfg.release_temp_c:
             self.mode = MODE_NORMAL
-        # else: release_temp_c < temp_c < start_temp_c -> stay in current mode (hysteresis)
 
         if self.mode == MODE_NORMAL:
-            return Decision(
-                mode=MODE_NORMAL,
-                target_gr_mhz=None,
-                target_mem_mhz=None,
-                pause_fraction=0.0,
-                hold_pause=False,
-                reason=f"temp {temp_c:.0f}C within safe range",
-            )
+            return Decision(MODE_NORMAL, None, None, 0.0, False, f"temp {temp_c:.0f}C within safe range")
 
         if self.mode == MODE_THROTTLING:
             cap = self._ramp_cap(temp_c) if (cfg.enable_clock_clamp and clock_clamp_available) else None
@@ -703,62 +966,30 @@ class ThermalController:
             if not clock_clamp_available and cfg.fallback_duty_cycle_on_clock_error and cfg.enable_duty_cycle:
                 pause_frac = self._progressive_pause_fraction(temp_c)
             reason = (
-                f"ramp {temp_c:.0f}C ({cfg.start_temp_c:.0f}-{cfg.hard_temp_c:.0f}C)"
+                f"[{cfg.active_profile}] ramp {temp_c:.0f}C ({cfg.start_temp_c:.0f}-{cfg.hard_temp_c:.0f}C)"
                 + (f" -> gr<={cap}MHz" if cap is not None else f" -> duty_pause={pause_frac:.0%}")
             )
-            return Decision(
-                mode=MODE_THROTTLING,
-                target_gr_mhz=cap,
-                target_mem_mhz=None,
-                pause_fraction=pause_frac,
-                hold_pause=False,
-                reason=reason,
-            )
+            return Decision(MODE_THROTTLING, cap, None, pause_frac, False, reason)
 
         if self.mode == MODE_HARD:
-            cap = (
-                snap_clock(cfg.hard_cap_mhz, self.supported_gr)
-                if (cfg.enable_clock_clamp and clock_clamp_available)
-                else None
-            )
-            mem_cap = (
-                snap_clock(cfg.hard_mem_mhz, self.supported_mem)
-                if (cfg.enable_mem_clamp and clock_clamp_available)
-                else None
-            )
+            cap = snap_clock(cfg.hard_cap_mhz, self.supported_gr) if (cfg.enable_clock_clamp and clock_clamp_available) else None
+            mem_cap = snap_clock(cfg.hard_mem_mhz, self.supported_mem) if (cfg.enable_mem_clamp and clock_clamp_available) else None
             duty = cfg.enable_duty_cycle and (
-                cfg.duty_cycle_at_hard
-                or (not clock_clamp_available and cfg.fallback_duty_cycle_on_clock_error)
+                cfg.duty_cycle_at_hard or (not clock_clamp_available and cfg.fallback_duty_cycle_on_clock_error)
             )
             total = cfg.hard_pause_s + cfg.hard_resume_s
             pause_frac = round(cfg.hard_pause_s / total, 3) if duty else 0.0
-            return Decision(
-                mode=MODE_HARD,
-                target_gr_mhz=cap,
-                target_mem_mhz=mem_cap,
-                pause_fraction=pause_frac,
-                hold_pause=False,
-                reason=f"hard throttle {temp_c:.0f}C >= {cfg.hard_temp_c:.0f}C",
-            )
+            return Decision(MODE_HARD, cap, mem_cap, pause_frac, False, f"[{cfg.active_profile}] hard throttle {temp_c:.0f}C >= {cfg.hard_temp_c:.0f}C")
 
-        # MODE_CRITICAL
-        cap = (
-            snap_clock(cfg.critical_cap_mhz, self.supported_gr)
-            if (cfg.enable_clock_clamp and clock_clamp_available)
-            else None
-        )
-        mem_cap = (
-            snap_clock(cfg.hard_mem_mhz, self.supported_mem)
-            if (cfg.enable_mem_clamp and clock_clamp_available)
-            else None
-        )
+        cap = snap_clock(cfg.critical_cap_mhz, self.supported_gr) if (cfg.enable_clock_clamp and clock_clamp_available) else None
+        mem_cap = snap_clock(cfg.hard_mem_mhz, self.supported_mem) if (cfg.enable_mem_clamp and clock_clamp_available) else None
         return Decision(
-            mode=MODE_CRITICAL,
-            target_gr_mhz=cap,
-            target_mem_mhz=mem_cap,
-            pause_fraction=1.0 if cfg.enable_duty_cycle else 0.0,
-            hold_pause=cfg.enable_duty_cycle,
-            reason=f"CRITICAL {temp_c:.0f}C >= {cfg.critical_temp_c:.0f}C (release <= {cfg.critical_release_temp_c:.0f}C)",
+            MODE_CRITICAL,
+            cap,
+            mem_cap,
+            1.0 if cfg.enable_duty_cycle else 0.0,
+            cfg.enable_duty_cycle,
+            f"[{cfg.active_profile}] CRITICAL {temp_c:.0f}C >= {cfg.critical_temp_c:.0f}C (release <= {cfg.critical_release_temp_c:.0f}C)",
         )
 
 
@@ -775,12 +1006,20 @@ class GpuThrottleDaemon:
         self._run = cmd_runner
         self._kill = signal_sender
 
+        self.profiles = load_profiles(cfg.config_file, cfg.user_profiles_file)
         gr, mem = query_supported_clocks(cfg.gpu_index)
         self.controller = ThermalController(cfg, supported_gr=gr, supported_mem=mem)
         self.clock_clamp_available = cfg.enable_clock_clamp
         self.mem_clamp_available = cfg.enable_mem_clamp
         self._clock_err_logged = False
         self._mem_err_logged = False
+
+        self._target_uid: Optional[int] = os.getuid() if cfg.mode == "single-user" else None
+        self._proc_cpu_prev: Dict[int, Tuple[int, float]] = {}
+        self._clk_tck = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+        self._curve_samples: Deque[Tuple[float, Optional[int], bool, bool]] = deque(
+            load_history_curve_samples(cfg.history_csv, limit=600), maxlen=600
+        )
 
         self.active_gr_cap: Optional[int] = None
         self.active_mem_cap: Optional[int] = None
@@ -789,17 +1028,57 @@ class GpuThrottleDaemon:
         self._cycle_paused = False
         self._history_count = 0
         self._running = True
+        self._reload_requested = False
 
         LOG.info(
-            "Initialized gpu-throttle (gpu=%d, dry_run=%s, gr_clocks=%d, mem_clocks=%s, start=%.0fC, hard=%.0fC, crit=%.0fC)",
-            cfg.gpu_index,
-            dry_run,
-            len(gr),
-            mem or "N/A",
-            cfg.start_temp_c,
-            cfg.hard_temp_c,
-            cfg.critical_temp_c,
+            "Initialized gpu-throttle v%s (gpu=%d, mode=%s, profile=%s, dry_run=%s, gr_clocks=%d, mem_clocks=%s, start=%.0fC, hard=%.0fC, crit=%.0fC)",
+            __version__, cfg.gpu_index, cfg.mode, cfg.active_profile, dry_run,
+            len(gr), mem or "N/A", cfg.start_temp_c, cfg.hard_temp_c, cfg.critical_temp_c,
         )
+
+    def _maybe_reload_profile(self) -> None:
+        if self._reload_requested:
+            self._reload_requested = False
+            self.profiles = load_profiles(self.cfg.config_file, self.cfg.user_profiles_file)
+            LOG.info("Reloaded profiles (%d available)", len(self.profiles))
+        ctrl = self.cfg.active_profile_file
+        if ctrl is None or not ctrl.is_file():
+            return
+        try:
+            requested = ctrl.read_text(encoding="utf-8").strip()
+        except OSError:
+            return
+        if not requested or requested == self.cfg.active_profile:
+            return
+        self.profiles = load_profiles(self.cfg.config_file, self.cfg.user_profiles_file)
+        try:
+            apply_profile(self.cfg, requested, self.profiles)
+            LOG.info(
+                "Switched active profile to '%s' (start=%.0fC hard=%.0fC crit=%.0fC)",
+                requested, self.cfg.start_temp_c, self.cfg.hard_temp_c, self.cfg.critical_temp_c,
+            )
+        except ValueError as exc:
+            LOG.warning("Rejected profile switch to '%s': %s", requested, exc)
+
+    def _update_app_bottlenecks(self, tel: Telemetry, mode: str) -> None:
+        now = time.monotonic()
+        alive: Set[int] = set()
+        for app in tel.apps:
+            alive.add(app.pid)
+            jiffies = _read_proc_jiffies(app.pid)
+            prev = self._proc_cpu_prev.get(app.pid)
+            if jiffies is not None:
+                if prev is not None and (now - prev[1]) > 0.05:
+                    dt_s = now - prev[1]
+                    cpu_pct = max(0.0, 100.0 * (jiffies - prev[0]) / (self._clk_tck * dt_s))
+                    app.cpu_pct = round(cpu_pct, 1)
+                self._proc_cpu_prev[app.pid] = (jiffies, now)
+            app.bottleneck = classify_bottleneck(
+                tel.gpu_util_pct, app.cpu_pct, tel.sw_thermal_active, tel.hw_thermal_active, mode
+            )
+        for pid in list(self._proc_cpu_prev):
+            if pid not in alive:
+                self._proc_cpu_prev.pop(pid, None)
 
     def _apply_gr_clock(self, cap_mhz: Optional[int]) -> None:
         if not self.clock_clamp_available:
@@ -811,7 +1090,6 @@ class GpuThrottleDaemon:
                     self._run(["nvidia-smi", "-i", str(self.cfg.gpu_index), "-rgc"])
                 self.active_gr_cap = None
             return
-
         if (
             self.active_gr_cap is not None
             and abs(cap_mhz - self.active_gr_cap) < self.cfg.min_clock_change_mhz
@@ -820,12 +1098,10 @@ class GpuThrottleDaemon:
             return
         if self.active_gr_cap == cap_mhz:
             return
-
         if self.dry_run:
             LOG.info("[DRY-RUN] Would lock graphics clock: -lgc 0,%d", cap_mhz)
             self.active_gr_cap = cap_mhz
             return
-
         res = self._run(["nvidia-smi", "-i", str(self.cfg.gpu_index), "-lgc", f"0,{cap_mhz}"])
         if res.returncode == 0:
             LOG.info("Locked graphics clock to 0,%d MHz (%s)", cap_mhz, self.controller.mode)
@@ -833,9 +1109,7 @@ class GpuThrottleDaemon:
         else:
             msg = (res.stderr or res.stdout).strip()
             if not self._clock_err_logged:
-                LOG.warning(
-                    "Clock locking unavailable (%s). Falling back to duty-cycle throttling.", msg
-                )
+                LOG.warning("Clock locking unavailable (%s). Falling back to duty-cycle throttling.", msg)
                 self._clock_err_logged = True
             self.clock_clamp_available = False
             self.active_gr_cap = None
@@ -852,12 +1126,10 @@ class GpuThrottleDaemon:
             return
         if self.active_mem_cap == cap_mhz:
             return
-
         if self.dry_run:
             LOG.info("[DRY-RUN] Would lock memory clock: -lmc %d,%d", cap_mhz, cap_mhz)
             self.active_mem_cap = cap_mhz
             return
-
         res = self._run(["nvidia-smi", "-i", str(self.cfg.gpu_index), "-lmc", f"{cap_mhz},{cap_mhz}"])
         if res.returncode == 0:
             LOG.info("Locked memory clock to %d MHz", cap_mhz)
@@ -878,6 +1150,10 @@ class GpuThrottleDaemon:
                 continue
             if is_protected_process(app.name, self.cfg.protected_processes):
                 continue
+            if self._target_uid is not None:
+                puid = _process_uid(app.pid)
+                if puid is not None and puid != self._target_uid:
+                    continue
             out.append(app)
         return out
 
@@ -918,48 +1194,54 @@ class GpuThrottleDaemon:
             self._pause_apps(apps)
             self._cycle_paused = True
             return
-
         if decision.pause_fraction <= 0.0:
             if self.paused_pids:
                 self._resume_all()
             return
-
         cycle_len = self.cfg.hard_pause_s + self.cfg.hard_resume_s
         pause_len = cycle_len * min(0.95, max(0.05, decision.pause_fraction))
         elapsed = (time.monotonic() - self._cycle_start) % cycle_len
-        should_pause = elapsed < pause_len
-
-        if should_pause:
+        if elapsed < pause_len:
             self._pause_apps(apps)
             self._cycle_paused = True
         elif self._cycle_paused or self.paused_pids:
             self._resume_all()
 
     def step(self, telemetry: Telemetry) -> Decision:
+        self._maybe_reload_profile()
         decision = self.controller.evaluate(
             telemetry.temp_c, clock_clamp_available=self.clock_clamp_available
         )
         prev_clock_avail = self.clock_clamp_available
         self._apply_gr_clock(decision.target_gr_mhz)
         self._apply_mem_clock(decision.target_mem_mhz)
-        # If clock clamping just failed during this step, re-evaluate immediately for fallback duty cycle.
         if prev_clock_avail and not self.clock_clamp_available:
             decision = self.controller.evaluate(telemetry.temp_c, clock_clamp_available=False)
         self._apply_duty_cycle(decision, telemetry.apps)
-        self._write_state(telemetry, decision)
+        self._update_app_bottlenecks(telemetry, decision.mode)
+        self._curve_samples.append(
+            (float(telemetry.temp_c), telemetry.gpu_util_pct, telemetry.sw_thermal_active, telemetry.hw_thermal_active)
+        )
+        paste = analyze_thermal_paste(list(self._curve_samples))
+        self._write_state(telemetry, decision, paste)
         self._append_history(telemetry, decision)
         return decision
 
-    def _write_state(self, tel: Telemetry, dec: Decision) -> None:
+    def _write_state(self, tel: Telemetry, dec: Decision, paste: Dict) -> None:
         payload = {
+            "version": __version__,
             "timestamp": tel.timestamp,
             "pid": os.getpid(),
             "dry_run": self.dry_run,
+            "run_mode": self.cfg.mode,
+            "active_profile": self.cfg.active_profile,
             "gpu_index": self.cfg.gpu_index,
             "gpu_name": tel.gpu_name,
             "temp_c": tel.temp_c,
             "cpu_temp_c": tel.cpu_temp_c,
             "pstate": tel.pstate,
+            "gpu_util_pct": tel.gpu_util_pct,
+            "mem_util_pct": tel.mem_util_pct,
             "gr_clock_mhz": tel.gr_clock_mhz,
             "gr_max_clock_mhz": tel.gr_max_clock_mhz,
             "mem_clock_mhz": tel.mem_clock_mhz,
@@ -974,6 +1256,7 @@ class GpuThrottleDaemon:
             "active_mem_cap_mhz": self.active_mem_cap,
             "pause_fraction": dec.pause_fraction,
             "paused_pids": sorted(self.paused_pids),
+            "paste_health": paste,
             "apps": [dataclasses.asdict(a) for a in tel.apps],
             "thresholds": {
                 "release_temp_c": self.cfg.release_temp_c,
@@ -987,6 +1270,8 @@ class GpuThrottleDaemon:
             self.cfg.state_file.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.cfg.state_file.with_suffix(".tmp")
             tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            # Multi-user mode: world-readable state.json so non-root monitors can read it.
+            os.chmod(tmp, 0o644 if self.cfg.mode == "multi-user" else 0o600)
             tmp.replace(self.cfg.state_file)
         except OSError as exc:
             LOG.debug("Could not write state file %s: %s", self.cfg.state_file, exc)
@@ -1001,36 +1286,30 @@ class GpuThrottleDaemon:
             with path.open("a", newline="", encoding="utf-8") as f:
                 w = csv.writer(f)
                 if write_header:
-                    w.writerow(
-                        [
-                            "timestamp",
-                            "temp_c",
-                            "cpu_temp_c",
-                            "gr_clock_mhz",
-                            "mem_clock_mhz",
-                            "pstate",
-                            "mode",
-                            "active_gr_cap_mhz",
-                            "active_mem_cap_mhz",
-                            "pause_fraction",
-                            "paused_count",
-                        ]
-                    )
-                w.writerow(
-                    [
-                        tel.timestamp,
-                        tel.temp_c,
-                        "" if tel.cpu_temp_c is None else tel.cpu_temp_c,
-                        "" if tel.gr_clock_mhz is None else tel.gr_clock_mhz,
-                        "" if tel.mem_clock_mhz is None else tel.mem_clock_mhz,
-                        tel.pstate,
-                        dec.mode,
-                        "" if self.active_gr_cap is None else self.active_gr_cap,
-                        "" if self.active_mem_cap is None else self.active_mem_cap,
-                        dec.pause_fraction,
-                        len(self.paused_pids),
-                    ]
-                )
+                    w.writerow([
+                        "timestamp", "temp_c", "cpu_temp_c", "gpu_util_pct", "mem_util_pct",
+                        "gr_clock_mhz", "mem_clock_mhz", "pstate", "mode", "profile",
+                        "active_gr_cap_mhz", "active_mem_cap_mhz", "sw_thermal", "hw_thermal",
+                        "pause_fraction", "paused_count",
+                    ])
+                w.writerow([
+                    tel.timestamp,
+                    tel.temp_c,
+                    "" if tel.cpu_temp_c is None else tel.cpu_temp_c,
+                    "" if tel.gpu_util_pct is None else tel.gpu_util_pct,
+                    "" if tel.mem_util_pct is None else tel.mem_util_pct,
+                    "" if tel.gr_clock_mhz is None else tel.gr_clock_mhz,
+                    "" if tel.mem_clock_mhz is None else tel.mem_clock_mhz,
+                    tel.pstate,
+                    dec.mode,
+                    self.cfg.active_profile,
+                    "" if self.active_gr_cap is None else self.active_gr_cap,
+                    "" if self.active_mem_cap is None else self.active_mem_cap,
+                    int(tel.sw_thermal_active),
+                    int(tel.hw_thermal_active),
+                    dec.pause_fraction,
+                    len(self.paused_pids),
+                ])
             self._history_count += 1
             if self._history_count % 250 == 0:
                 self._trim_history(path)
@@ -1058,10 +1337,15 @@ class GpuThrottleDaemon:
     def stop(self, *_args: object) -> None:
         self._running = False
 
+    def request_reload(self, *_args: object) -> None:
+        self._reload_requested = True
+
     def run(self, once: bool = False) -> int:
         if not once:
             signal.signal(signal.SIGTERM, self.stop)
             signal.signal(signal.SIGINT, self.stop)
+            if hasattr(signal, "SIGHUP"):
+                signal.signal(signal.SIGHUP, self.request_reload)
             atexit.register(self.cleanup)
 
         while self._running:
@@ -1069,19 +1353,26 @@ class GpuThrottleDaemon:
                 tel = query_telemetry(self.cfg.gpu_index)
                 dec = self.step(tel)
                 if once:
+                    paste = analyze_thermal_paste(list(self._curve_samples))
                     print(
                         json.dumps(
                             {
+                                "version": __version__,
                                 "gpu": tel.gpu_name,
                                 "temp_c": tel.temp_c,
                                 "cpu_temp_c": tel.cpu_temp_c,
+                                "gpu_util_pct": tel.gpu_util_pct,
+                                "mem_util_pct": tel.mem_util_pct,
                                 "pstate": tel.pstate,
                                 "gr_clock_mhz": tel.gr_clock_mhz,
                                 "mem_clock_mhz": tel.mem_clock_mhz,
+                                "run_mode": self.cfg.mode,
+                                "active_profile": self.cfg.active_profile,
                                 "mode": dec.mode,
                                 "target_gr_mhz": dec.target_gr_mhz,
                                 "target_mem_mhz": dec.target_mem_mhz,
                                 "pause_fraction": dec.pause_fraction,
+                                "paste_health": paste,
                                 "reason": dec.reason,
                                 "dry_run": self.dry_run,
                                 "active_apps": [dataclasses.asdict(a) for a in tel.apps],
@@ -1104,17 +1395,31 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="NVIDIA MX230 thermal throttling daemon")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--config", type=Path, default=None, help="Path to gpu-throttle.conf")
+    parser.add_argument("--profile", type=str, default=None, help="Activate a named profile (e.g. balanced, silent, performance, training)")
+    parser.add_argument("--list-profiles", action="store_true", help="List available built-in and custom profiles")
     parser.add_argument("--doctor", action="store_true", help="Run backend/driver/nvidia-smi diagnostics and exit")
-    parser.add_argument("--json", action="store_true", help="Emit JSON output (with --doctor)")
+    parser.add_argument("--json", action="store_true", help="Emit JSON output (with --doctor or --list-profiles)")
     parser.add_argument("--dry-run", action="store_true", help="Log actions without clamping clocks or pausing PIDs")
     parser.add_argument("--once", action="store_true", help="Run a single poll step, print JSON, and exit")
-    parser.add_argument("--user-mode", action="store_true", help="Use user-writable XDG state/log paths")
+    parser.add_argument("--user-mode", action="store_true", help="Single-user mode with XDG paths and UID scoping")
     return parser.parse_args(argv)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
-    cfg = load_config(args.config, user_mode=args.user_mode)
+    if args.list_profiles:
+        profiles = load_profiles(args.config, default_user_profiles_path())
+        if args.json:
+            print(json.dumps(profiles, indent=2))
+        else:
+            print(f"=== Available Profiles (v{__version__}) ===")
+            for name, p in sorted(profiles.items()):
+                print(
+                    f"  {name:<14} {p['release_temp_c']:.0f}/{p['start_temp_c']:.0f}/{p['hard_temp_c']:.0f}/{p['critical_temp_c']:.0f} C"
+                    f"   GR {int(p['start_cap_mhz'])}->{int(p['hard_cap_mhz'])}->{int(p['critical_cap_mhz'])} MHz"
+                )
+        return 0
+    cfg = load_config(args.config, user_mode=args.user_mode, profile_override=args.profile)
     if args.doctor:
         return print_diagnostics(run_diagnostics(cfg), as_json=args.json)
     logging.basicConfig(

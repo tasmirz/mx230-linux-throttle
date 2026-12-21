@@ -12,16 +12,16 @@ usage() {
 Usage: $(basename "$0") [--system | --user] [--dry-run]
 
 Modes:
-  --system   Install system-wide (requires root; enables GPU clock locking)
-  --user     Install for current user only (no root; uses SIGSTOP/SIGCONT fallback)
-  --dry-run  Print actions without modifying the system
+  --system / --multi-user   Install system-wide (requires root; enables GPU clock locking)
+  --user   / --single-user  Install for current user only (no root; SIGSTOP/SIGCONT fallback)
+  --dry-run                 Print actions without modifying the system
 EOF
 }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --system) MODE="system"; shift ;;
-    --user) MODE="user"; shift ;;
+    --system|--multi-user) MODE="system"; shift ;;
+    --user|--single-user) MODE="user"; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; usage; exit 1 ;;
@@ -53,6 +53,9 @@ if [[ "${MODE}" == "system" ]]; then
     echo "Error: --system installation requires root (run with sudo)." >&2
     exit 1
   fi
+  if [[ -f "${HOME}/.config/systemd/user/gpu-throttle-user.service" ]]; then
+    echo "Note: user service exists — consider removing duplicate with: ./scripts/uninstall.sh --user --purge"
+  fi
   echo "Installing gpu-throttle in SYSTEM mode..."
   run install -d /etc/gpu-throttle /var/log/gpu-throttle
   run install -m 0755 "${REPO_DIR}/src/gpu_throttle_daemon.py" /usr/local/bin/gpu-throttle-daemon
@@ -68,6 +71,13 @@ if [[ "${MODE}" == "system" ]]; then
   echo "Done! Check status with: sudo systemctl status gpu-throttle.service"
   echo "Live monitor: gpu-throttle-monitor --watch"
 else
+  if [[ -f /etc/systemd/system/gpu-throttle.service || -f /usr/lib/systemd/system/gpu-throttle.service ]]; then
+    echo "Warning: system-wide gpu-throttle.service is already installed!"
+    echo "         Running both system and user modes is not recommended."
+    if [[ "${DRY_RUN}" -eq 0 ]]; then
+      echo "         Use './scripts/uninstall.sh --system' first if you want single-user mode only."
+    fi
+  fi
   echo "Installing gpu-throttle in USER mode..."
   BIN_DIR="${HOME}/.local/bin"
   CFG_DIR="${HOME}/.config/gpu-throttle"
