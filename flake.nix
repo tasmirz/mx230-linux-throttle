@@ -16,7 +16,7 @@
         in {
           default = pkgs.stdenvNoCC.mkDerivation {
             pname = "mx230-linux-throttle";
-            version = "0.2.0";
+            version = "0.3.0";
             src = self;
             nativeBuildInputs = [ pkgs.python3 ];
             dontBuild = true;

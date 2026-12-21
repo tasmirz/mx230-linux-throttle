@@ -1,5 +1,5 @@
 Name:           mx230-linux-throttle
-Version:        0.2.0
+Version:        0.3.0
 Release:        1%{?dist}
 Summary:        Thermal throttling daemon and curses TUI monitor for NVIDIA GeForce MX230
 License:        MIT

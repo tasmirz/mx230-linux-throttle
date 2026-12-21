@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-21
+
+### Added
+- **Backend & `nvidia-smi` diagnostics (`--doctor`)**:
+  - `classify_nvidia_smi_error()` detects missing binary, `Driver/library version mismatch`, NVML initialization failure, missing/powered-off GPU, timeout, and malformed CSV output with actionable distro-aware fix hints.
+  - `validate_config()` checks temperature hysteresis ordering, clock cap ordering, and poll interval bounds.
+  - `run_diagnostics()` inspects Python runtime, `curses`, config sanity, NVIDIA PCI device (`0x10de`), kernel driver (`nvidia` vs `nouveau`), `nvidia-smi`, telemetry schema, supported clocks, clock-clamp privileges, CPU thermal sensor, and active/duplicate systemd services.
+  - Added `--doctor` and `--json` flags to both standalone binaries (`gpu-throttle-daemon` and `gpu-throttle-monitor`), helper script `scripts/doctor.sh`, and `make doctor`.
+  - Added **`[d]` Diagnostics** full-screen overlay inside the `curses` TUI (with `[r]` to re-run and `[d]`/`[Esc]` to return) and automatic error guidance when telemetry fails.
+- Added unit test suite `tests/test_diagnostics.py`.
+
 ## [0.2.0] - 2026-12-21
 
 ### Added

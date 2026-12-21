@@ -1,6 +1,6 @@
 # mx230-linux-throttle
 
-[![Version](https://img.shields.io/badge/version-0.2.0-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.3.0-blue.svg)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Python >= 3.9](https://img.shields.io/badge/python-%3E%3D3.9-brightgreen.svg)](pyproject.toml)
 [![Zero pip deps](https://img.shields.io/badge/dependencies-zero%20pip%20deps-orange.svg)](#requirements--dependencies)
@@ -49,7 +49,7 @@ sudo systemctl enable --now gpu-throttle.service
 ### Debian / Ubuntu / Pop!_OS / Linux Mint (`.deb`)
 ```bash
 # Install release .deb directly:
-sudo apt install ./mx230-linux-throttle_0.2.0_all.deb
+sudo apt install ./mx230-linux-throttle_0.3.0_all.deb
 sudo systemctl enable --now gpu-throttle.service
 
 # Or build locally:
@@ -58,7 +58,7 @@ make deb
 
 ### Fedora / RHEL / Rocky / Alma / openSUSE (`.spec`)
 ```bash
-rpmbuild -ta mx230-linux-throttle-0.2.0.tar.gz   # or build with packaging/rpm/mx230-linux-throttle.spec
+rpmbuild -ta mx230-linux-throttle-0.3.0.tar.gz   # or build with packaging/rpm/mx230-linux-throttle.spec
 sudo dnf install ~/rpmbuild/RPMS/noarch/mx230-linux-throttle-*.rpm
 sudo systemctl enable --now gpu-throttle.service
 ```
@@ -107,15 +107,21 @@ gpu-throttle-monitor --once
 gpu-throttle-monitor --once --json
 gpu-throttle-monitor --version
 
+# Run full backend / nvidia-smi / driver diagnostics
+gpu-throttle-daemon --doctor
+gpu-throttle-monitor --doctor --json
+./scripts/doctor.sh   # or: make doctor
+
 # Service status + recent logs + live snapshot
 ./scripts/status.sh
 ```
 
 ### TUI Hotkeys
-- `q` / `Esc`: Quit
+- `q` / `Esc`: Quit (or close Diagnostics view)
 - `p` / `Space`: Pause / resume polling
+- `d`: Toggle **Backend & System Diagnostics** view
 - `+` / `-`: Adjust refresh interval (`0.5s – 5.0s`)
-- `r`: Force immediate refresh
+- `r`: Force immediate refresh / re-run diagnostics
 
 ## Uninstall
 

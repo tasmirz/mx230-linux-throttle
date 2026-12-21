@@ -5,7 +5,7 @@ UNITDIR    ?= /usr/lib/systemd/system
 DATAROOT   ?= $(PREFIX)/share
 DESTDIR    ?=
 
-.PHONY: all install uninstall test check deb arch clean
+.PHONY: all install uninstall test check doctor deb arch clean
 
 all:
 	@echo "Nothing to compile (pure Python 3 stdlib). Run 'make test', 'sudo make install', 'make deb', or 'make arch'."
@@ -38,6 +38,9 @@ test:
 
 check:
 	./scripts/check_deps.sh
+
+doctor:
+	./scripts/doctor.sh
 
 deb:
 	./packaging/deb/build_deb.sh

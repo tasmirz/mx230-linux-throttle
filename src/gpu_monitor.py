@@ -12,12 +12,13 @@ import datetime as dt
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import time
 from typing import Deque, Dict, List, Optional, Tuple
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 
 @dataclasses.dataclass
@@ -90,7 +91,150 @@ def read_cpu_package_temp() -> Optional[int]:
     return max(temps) if temps else None
 
 
+def classify_nvidia_smi_error(
+    returncode: Optional[int],
+    stdout: str,
+    stderr: str,
+    binary_path: Optional[str] = None,
+) -> Tuple[str, str, str]:
+    if binary_path is None:
+        return (
+            "MISSING_BINARY",
+            "nvidia-smi not found in PATH",
+            "Install NVIDIA drivers: Arch 'sudo pacman -S nvidia-utils' | Debian/Ubuntu 'sudo apt install nvidia-utils' | Fedora 'sudo dnf install xorg-x11-drv-nvidia'.",
+        )
+    combined = f"{stderr}\n{stdout}".strip()
+    low = combined.lower()
+    if returncode is None:
+        return (
+            "TIMEOUT",
+            "nvidia-smi timed out (>5s)",
+            "GPU driver or PCI bus may be hung. Check 'dmesg | grep -i nvidia' or reboot.",
+        )
+    if "driver/library version mismatch" in low:
+        return (
+            "VERSION_MISMATCH",
+            "NVIDIA driver/library version mismatch",
+            "Driver updated without rebooting. Reboot to reload matching kernel modules.",
+        )
+    if "failed to initialize nvml" in low or "nvidia-smi has failed" in low:
+        return (
+            "NVML_INIT_FAILED",
+            "Failed to initialize NVML",
+            "Check 'lsmod | grep nvidia', Secure Boot signing, or rebuild DKMS modules.",
+        )
+    if "no devices were found" in low or "invalid gpu index" in low or "no supported devices" in low:
+        return (
+            "NO_DEVICES",
+            "No matching NVIDIA GPU device found",
+            "GPU may be powered off (Optimus/RTD3) or gpu_index is wrong. Check 'lspci | grep -i nvidia'.",
+        )
+    if returncode == 0 and (len(stdout.strip().split(",")) < 10 or _parse_int(stdout.strip().split(",")[1]) is None):
+        return (
+            "BAD_OUTPUT",
+            f"Unexpected nvidia-smi CSV output: {stdout.strip()[:100]!r}",
+            "nvidia-smi may be incompatible or a wrapper script. Check 'which nvidia-smi'.",
+        )
+    return (
+        "QUERY_FAILED",
+        f"nvidia-smi failed (exit {returncode}): {combined[:140] or 'no output'}",
+        "Press [d] or run 'gpu-throttle-monitor --doctor' for full diagnostics.",
+    )
+
+
+def run_diagnostics(gpu_index: int = 0) -> List[Dict]:
+    checks: List[Dict] = []
+
+    def add(name: str, status: str, detail: str, hint: str = "") -> None:
+        checks.append({"name": name, "status": status, "detail": detail, "hint": hint})
+
+    py_ok = sys.version_info >= (3, 9)
+    add("Python runtime", "OK" if py_ok else "FAIL", f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")
+
+    pci_n = 0
+    for vendor in Path("/sys/bus/pci/devices").glob("*/vendor"):
+        try:
+            if vendor.read_text(encoding="utf-8").strip().lower() == "0x10de":
+                pci_n += 1
+        except OSError:
+            continue
+    add("NVIDIA PCI device", "OK" if pci_n > 0 else "WARN", f"{pci_n} device(s) (0x10de)")
+
+    try:
+        mods = {line.split()[0] for line in Path("/proc/modules").read_text(encoding="utf-8").splitlines() if line.strip()}
+    except OSError:
+        mods = set()
+    if "nvidia" in mods:
+        add("Kernel driver", "OK", "'nvidia' loaded")
+    elif "nouveau" in mods:
+        add("Kernel driver", "FAIL", "'nouveau' loaded instead of 'nvidia'", "Install proprietary NVIDIA driver & blacklist nouveau.")
+    else:
+        add("Kernel driver", "FAIL", "no NVIDIA module loaded", "Run 'sudo modprobe nvidia' or reinstall driver.")
+
+    smi_path = shutil.which("nvidia-smi")
+    if not smi_path:
+        code, summary, hint = classify_nvidia_smi_error(127, "", "", binary_path=None)
+        add("nvidia-smi", "FAIL", f"{code}: {summary}", hint)
+        add("Telemetry query", "FAIL", "skipped (nvidia-smi missing)", hint)
+    else:
+        add("nvidia-smi", "OK", smi_path)
+        query = (
+            "name,temperature.gpu,pstate,"
+            "clocks.current.graphics,clocks.max.graphics,"
+            "clocks.current.memory,clocks.max.memory,"
+            "clocks_event_reasons.sw_thermal_slowdown,"
+            "clocks_event_reasons.hw_thermal_slowdown,"
+            "clocks_event_reasons.sw_power_cap"
+        )
+        try:
+            res = subprocess.run(
+                [smi_path, "-i", str(gpu_index), f"--query-gpu={query}", "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=5.0, check=False,
+            )
+            parts = [p.strip() for p in res.stdout.strip().splitlines()[0].split(",")] if res.stdout.strip() else []
+            temp = _parse_int(parts[1]) if len(parts) >= 2 else None
+            if res.returncode != 0 or len(parts) < 10 or temp is None:
+                code, summary, hint = classify_nvidia_smi_error(res.returncode, res.stdout, res.stderr, smi_path)
+                add("Telemetry query", "FAIL", f"{code}: {summary}", hint)
+            else:
+                add("Telemetry query", "OK", f"{parts[0]} | {temp} C | {parts[2]} | GR {parts[3]}/{parts[4]} MHz")
+        except subprocess.TimeoutExpired:
+            code, summary, hint = classify_nvidia_smi_error(None, "", "", smi_path)
+            add("Telemetry query", "FAIL", f"{code}: {summary}", hint)
+
+    cpu_t = read_cpu_package_temp()
+    add("CPU sensor", "OK" if cpu_t is not None else "WARN", f"{cpu_t} C" if cpu_t is not None else "not found")
+
+    state, active = load_daemon_state(None)
+    if state and active:
+        add("Daemon state", "OK", f"{state.get('mode')} (age {state.get('_age_s')}s, clamp={'on' if state.get('clock_clamp_available') else 'fallback'})")
+    elif state:
+        add("Daemon state", "WARN", f"STALE ({state.get('_age_s')}s ago)", "Check 'systemctl status gpu-throttle.service'.")
+    else:
+        add("Daemon state", "WARN", "no active daemon state found", "Start with 'sudo systemctl enable --now gpu-throttle.service'.")
+    return checks
+
+
+def print_diagnostics(checks: List[Dict], as_json: bool = False) -> int:
+    has_fail = any(c["status"] == "FAIL" for c in checks)
+    has_warn = any(c["status"] == "WARN" for c in checks)
+    if as_json:
+        print(json.dumps({"version": __version__, "overall": "FAIL" if has_fail else ("WARN" if has_warn else "OK"), "checks": checks}, indent=2))
+    else:
+        print(f"=== GPU-Throttle Diagnostics (v{__version__}) ===")
+        for c in checks:
+            print(f"  [{c['status']:<4}] {c['name']:<20} {c['detail']}")
+            if c.get("hint"):
+                print(f"         -> Hint: {c['hint']}")
+        print(f"\nOverall: {'FAIL' if has_fail else ('WARN' if has_warn else 'OK')}")
+    return 1 if has_fail else 0
+
+
 def query_telemetry(gpu_index: int = 0) -> Telemetry:
+    smi_path = shutil.which("nvidia-smi")
+    if not smi_path:
+        code, summary, hint = classify_nvidia_smi_error(127, "", "", binary_path=None)
+        raise RuntimeError(f"{code}: {summary}. {hint}")
     query = (
         "name,temperature.gpu,pstate,"
         "clocks.current.graphics,clocks.max.graphics,"
@@ -99,22 +243,29 @@ def query_telemetry(gpu_index: int = 0) -> Telemetry:
         "clocks_event_reasons.hw_thermal_slowdown,"
         "clocks_event_reasons.sw_power_cap"
     )
-    res = subprocess.run(
-        ["nvidia-smi", "-i", str(gpu_index), f"--query-gpu={query}", "--format=csv,noheader,nounits"],
-        capture_output=True,
-        text=True,
-        timeout=5.0,
-        check=False,
-    )
+    try:
+        res = subprocess.run(
+            [smi_path, "-i", str(gpu_index), f"--query-gpu={query}", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        code, summary, hint = classify_nvidia_smi_error(None, "", "", smi_path)
+        raise RuntimeError(f"{code}: {summary}. {hint}") from exc
     if res.returncode != 0 or not res.stdout.strip():
-        raise RuntimeError(f"nvidia-smi query failed: {res.stderr.strip() or res.stdout.strip()}")
+        code, summary, hint = classify_nvidia_smi_error(res.returncode, res.stdout, res.stderr, smi_path)
+        raise RuntimeError(f"{code}: {summary}. {hint}")
     parts = [p.strip() for p in res.stdout.strip().splitlines()[0].split(",")]
     if len(parts) < 10:
-        raise RuntimeError(f"Unexpected nvidia-smi CSV output: {res.stdout.strip()!r}")
+        code, summary, hint = classify_nvidia_smi_error(res.returncode, res.stdout, res.stderr, smi_path)
+        raise RuntimeError(f"{code}: {summary}. {hint}")
 
     temp = _parse_int(parts[1])
     if temp is None:
-        raise RuntimeError(f"Could not parse GPU temperature from {parts[1]!r}")
+        code, summary, hint = classify_nvidia_smi_error(res.returncode, res.stdout, res.stderr, smi_path)
+        raise RuntimeError(f"{code}: {summary}. {hint}")
 
     apps: List[ComputeApp] = []
     app_res = subprocess.run(
@@ -453,8 +604,9 @@ def _draw_tui(
         _safe_add(stdscr, 0, max_x - len(badge) - 1, badge, b_attr)
 
     if err and not tel:
-        _safe_add_clipped(stdscr, 2, 2, max_x - 2, f"Telemetry error: {err}", curses.color_pair(CP_RED) | curses.A_BOLD)
-        _safe_add_clipped(stdscr, max_y - 1, 1, max_x - 1, "[q] Quit  [r] Retry", dim_attr)
+        _safe_add_clipped(stdscr, 2, 2, max_x - 2, "Backend / Telemetry Error", curses.A_BOLD | curses.color_pair(CP_RED))
+        _safe_add_clipped(stdscr, 4, 2, max_x - 2, err, curses.color_pair(CP_YELLOW))
+        _safe_add_clipped(stdscr, max_y - 1, 1, max_x - 1, "[d] Diagnostics  [r] Retry  [q] Quit", dim_attr)
         stdscr.refresh()
         return
 
@@ -654,16 +806,51 @@ def _draw_tui(
     footer_attr = curses.color_pair(CP_HEADER)
     _safe_add(stdscr, max_y - 1, 0, " " * max_x, footer_attr)
     status_tag = "PAUSED" if paused else f"every {interval_s:.1f}s"
-    left_keys = " [q] Quit  [p] Pause/Resume  [+/-] Speed  [r] Refresh"
+    left_keys = " [q] Quit  [p] Pause  [d] Diagnostics  [+/-] Speed  [r] Refresh"
     right_tag = f"{status_tag} "
     if max_x >= len(left_keys) + len(right_tag) + 2:
         _safe_add(stdscr, max_y - 1, 0, left_keys, footer_attr | curses.A_BOLD)
         _safe_add(stdscr, max_y - 1, max_x - len(right_tag), right_tag, footer_attr)
     else:
-        compact_keys = " [q]Quit [p]Pause [+/-]Spd [r]Ref"
+        compact_keys = " [q]Quit [p]Pause [d]Diag [+/-] [r]"
         _safe_add_clipped(stdscr, max_y - 1, 0, max_x - len(right_tag) - 1, compact_keys, footer_attr | curses.A_BOLD)
         _safe_add(stdscr, max_y - 1, max(0, max_x - len(right_tag)), right_tag, footer_attr)
 
+    stdscr.refresh()
+
+
+def _draw_diagnostics(stdscr: curses.window, checks: List[Dict]) -> None:
+    stdscr.erase()
+    max_y, max_x = stdscr.getmaxyx()
+    hdr_attr = curses.color_pair(CP_HEADER) | curses.A_BOLD
+    border_attr = curses.color_pair(CP_CYAN) | curses.A_DIM
+    dim_attr = curses.color_pair(CP_DIM) | curses.A_DIM
+
+    _safe_add(stdscr, 0, 0, " " * max_x, hdr_attr)
+    _safe_add_clipped(stdscr, 0, 1, max_x - 2, f"GPU-THROTTLE v{__version__}  •  Backend & System Diagnostics", hdr_attr)
+
+    panel_w = max(10, max_x - 2)
+    panel_h = max(5, max_y - 3)
+    inner_right = panel_w - 1
+    _draw_box(stdscr, 2, 1, panel_h, panel_w, "Backend & System Diagnostics", border_attr)
+
+    row = 3
+    max_row = 2 + panel_h - 1
+    for c in checks:
+        if row >= max_row:
+            break
+        st = c["status"]
+        s_pair = CP_GREEN if st == "OK" else (CP_YELLOW if st == "WARN" else CP_RED)
+        _safe_add_clipped(stdscr, row, 3, inner_right, f"[{st:<4}]", curses.color_pair(s_pair) | curses.A_BOLD)
+        _safe_add_clipped(stdscr, row, 10, inner_right, f"{c['name']}: {c['detail']}")
+        row += 1
+        if c.get("hint") and row < max_row:
+            _safe_add_clipped(stdscr, row, 10, inner_right, f"-> {c['hint']}", dim_attr)
+            row += 1
+
+    footer_attr = curses.color_pair(CP_HEADER)
+    _safe_add(stdscr, max_y - 1, 0, " " * max_x, footer_attr)
+    _safe_add_clipped(stdscr, max_y - 1, 0, max_x - 1, " [d/Esc] Back  [r] Re-run  [q] Quit", footer_attr | curses.A_BOLD)
     stdscr.refresh()
 
 
@@ -680,6 +867,8 @@ def run_tui(args: argparse.Namespace) -> int:
         history: Deque[int] = deque(seed_history(max(10, args.history)), maxlen=max(10, args.history))
         interval = max(0.5, min(5.0, float(args.interval)))
         paused = False
+        show_diag = False
+        diag_checks: Optional[List[Dict]] = None
         last_poll = 0.0
         tel: Optional[Telemetry] = None
         err: Optional[str] = None
@@ -688,21 +877,29 @@ def run_tui(args: argparse.Namespace) -> int:
         dirty = True
 
         while True:
-            now = time.monotonic()
-            if (not paused and (now - last_poll) >= interval) or tel is None:
-                try:
-                    tel = query_telemetry(args.gpu_index)
-                    err = None
-                    history.append(tel.temp_c)
-                except Exception as exc:
-                    err = str(exc)
-                state, active = load_daemon_state(args.state_file)
-                last_poll = now
-                dirty = True
+            if show_diag:
+                if diag_checks is None:
+                    diag_checks = run_diagnostics(args.gpu_index)
+                    dirty = True
+                if dirty:
+                    _draw_diagnostics(stdscr, diag_checks)
+                    dirty = False
+            else:
+                now = time.monotonic()
+                if (not paused and (now - last_poll) >= interval) or (tel is None and err is None):
+                    try:
+                        tel = query_telemetry(args.gpu_index)
+                        err = None
+                        history.append(tel.temp_c)
+                    except Exception as exc:
+                        err = str(exc)
+                    state, active = load_daemon_state(args.state_file)
+                    last_poll = now
+                    dirty = True
 
-            if dirty:
-                _draw_tui(stdscr, tel, err, state, active, history, interval, paused)
-                dirty = False
+                if dirty:
+                    _draw_tui(stdscr, tel, err, state, active, history, interval, paused)
+                    dirty = False
 
             try:
                 ch = stdscr.getch()
@@ -712,20 +909,34 @@ def run_tui(args: argparse.Namespace) -> int:
             if ch == -1:
                 time.sleep(0.05)
                 continue
-            if ch in (ord("q"), ord("Q"), 27):
+            if ch in (ord("q"), ord("Q")):
                 return 0
-            if ch in (ord("p"), ord("P"), ord(" ")):
+            if ch == 27:  # Esc closes diagnostics overlay first, otherwise quits
+                if show_diag:
+                    show_diag = False
+                    dirty = True
+                else:
+                    return 0
+            elif ch in (ord("d"), ord("D")):
+                show_diag = not show_diag
+                if show_diag:
+                    diag_checks = None
+                dirty = True
+            elif ch in (ord("p"), ord("P"), ord(" ")) and not show_diag:
                 paused = not paused
                 dirty = True
-            elif ch in (ord("+"), ord("=")):
+            elif ch in (ord("+"), ord("=")) and not show_diag:
                 interval = max(0.5, round(interval - 0.5, 1))
                 dirty = True
-            elif ch in (ord("-"), ord("_")):
+            elif ch in (ord("-"), ord("_")) and not show_diag:
                 interval = min(5.0, round(interval + 0.5, 1))
                 dirty = True
             elif ch in (ord("r"), ord("R")):
-                last_poll = 0.0
-                paused = False
+                if show_diag:
+                    diag_checks = None
+                else:
+                    last_poll = 0.0
+                    paused = False
                 dirty = True
             elif ch == curses.KEY_RESIZE:
                 dirty = True
@@ -736,11 +947,12 @@ def run_tui(args: argparse.Namespace) -> int:
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Monitor NVIDIA MX230 and gpu-throttle status")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument("--doctor", action="store_true", help="Run backend/driver/nvidia-smi diagnostics and exit")
     parser.add_argument("--watch", action="store_true", help="Launch live full-screen curses TUI")
     parser.add_argument("--plain", action="store_true", help="Use plain ANSI output instead of curses TUI")
     parser.add_argument("--interval", type=float, default=1.0, help="Refresh interval in seconds (0.5-5.0)")
     parser.add_argument("--once", action="store_true", help="Print one snapshot and exit")
-    parser.add_argument("--json", action="store_true", help="Print snapshot as JSON and exit")
+    parser.add_argument("--json", action="store_true", help="Print snapshot or diagnostics as JSON and exit")
     parser.add_argument("--history", type=int, default=300, help="Temperature history window size")
     parser.add_argument("--gpu-index", type=int, default=0, help="GPU index")
     parser.add_argument("--state-file", type=Path, default=None, help="Explicit state.json path")
@@ -749,6 +961,9 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = parse_args(argv)
+
+    if args.doctor:
+        return print_diagnostics(run_diagnostics(args.gpu_index), as_json=args.json)
 
     wants_once = args.once or args.json or args.plain or not sys.stdout.isatty()
     if (args.watch and not args.plain and not args.json and not args.once and sys.stdout.isatty()) or (

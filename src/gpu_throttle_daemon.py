@@ -20,6 +20,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -27,7 +28,7 @@ import time
 from typing import Callable, Iterable, List, Optional, Sequence, Set, Tuple
 
 LOG = logging.getLogger("gpu-throttle")
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 MODE_NORMAL = "NORMAL"
 MODE_THROTTLING = "THROTTLING"
@@ -234,7 +235,333 @@ def read_cpu_package_temp() -> Optional[int]:
     return max(temps) if temps else None
 
 
+def classify_nvidia_smi_error(
+    returncode: Optional[int],
+    stdout: str,
+    stderr: str,
+    binary_path: Optional[str] = None,
+) -> Tuple[str, str, str]:
+    """Classify an nvidia-smi failure into (code, summary, actionable_hint)."""
+    if binary_path is None:
+        return (
+            "MISSING_BINARY",
+            "nvidia-smi was not found in PATH",
+            "Install NVIDIA drivers: Arch 'sudo pacman -S nvidia-utils' | "
+            "Debian/Ubuntu 'sudo apt install nvidia-utils' | "
+            "Fedora 'sudo dnf install xorg-x11-drv-nvidia'.",
+        )
+    combined = f"{stderr}\n{stdout}".strip()
+    low = combined.lower()
+    if returncode is None:
+        return (
+            "TIMEOUT",
+            "nvidia-smi timed out (>5s)",
+            "The GPU driver or PCI bus may be hung. Check 'dmesg | grep -i nvidia' or reboot.",
+        )
+    if "driver/library version mismatch" in low:
+        return (
+            "VERSION_MISMATCH",
+            "NVIDIA driver/library version mismatch",
+            "The driver was updated without rebooting. Reboot the system to reload matching kernel modules.",
+        )
+    if "failed to initialize nvml" in low or "nvidia-smi has failed" in low:
+        return (
+            "NVML_INIT_FAILED",
+            "Failed to initialize NVML / communicate with NVIDIA driver",
+            "Check 'lsmod | grep nvidia', verify Secure Boot module signing, or rebuild DKMS modules.",
+        )
+    if "no devices were found" in low or "invalid gpu index" in low or "no supported devices" in low:
+        return (
+            "NO_DEVICES",
+            "No matching NVIDIA GPU device found",
+            "GPU may be powered off (Optimus/RTD3) or gpu_index is wrong in config. Check 'lspci | grep -i nvidia'.",
+        )
+    if returncode == 0 and (len(stdout.strip().split(",")) < 10 or _parse_int(stdout.strip().split(",")[1]) is None):
+        return (
+            "BAD_OUTPUT",
+            f"Unexpected nvidia-smi CSV output: {stdout.strip()[:120]!r}",
+            "Your nvidia-smi binary may be an incompatible version or wrapper script. Check 'which nvidia-smi'.",
+        )
+    return (
+        "QUERY_FAILED",
+        f"nvidia-smi failed (exit {returncode}): {combined[:160] or 'no output'}",
+        "Run 'gpu-throttle-daemon --doctor' (or 'nvidia-smi') to inspect driver health.",
+    )
+
+
+def validate_config(cfg: Config) -> List[str]:
+    """Return a list of configuration errors (empty if valid)."""
+    issues: List[str] = []
+    if not (cfg.release_temp_c < cfg.start_temp_c < cfg.hard_temp_c < cfg.critical_temp_c):
+        issues.append(
+            f"Thermal thresholds must satisfy release < start < hard < critical "
+            f"(got {cfg.release_temp_c}/{cfg.start_temp_c}/{cfg.hard_temp_c}/{cfg.critical_temp_c})."
+        )
+    if cfg.critical_release_temp_c >= cfg.critical_temp_c:
+        issues.append(
+            f"critical_release_temp_c ({cfg.critical_release_temp_c}) must be < critical_temp_c ({cfg.critical_temp_c})."
+        )
+    if not (cfg.start_cap_mhz >= cfg.hard_cap_mhz >= cfg.critical_cap_mhz > 0):
+        issues.append(
+            f"Clock caps must satisfy start >= hard >= critical > 0 "
+            f"(got {cfg.start_cap_mhz}/{cfg.hard_cap_mhz}/{cfg.critical_cap_mhz})."
+        )
+    if cfg.poll_interval_s < 0.2:
+        issues.append(f"poll_interval_s ({cfg.poll_interval_s}) must be >= 0.2s.")
+    return issues
+
+
+def _detect_nvidia_pci() -> int:
+    count = 0
+    for vendor in Path("/sys/bus/pci/devices").glob("*/vendor"):
+        try:
+            if vendor.read_text(encoding="utf-8").strip().lower() == "0x10de":
+                count += 1
+        except OSError:
+            continue
+    return count
+
+
+def _detect_kernel_drivers() -> Tuple[bool, bool]:
+    """Return (nvidia_loaded, nouveau_loaded) from /proc/modules."""
+    try:
+        mods = {
+            line.split()[0]
+            for line in Path("/proc/modules").read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        }
+        return ("nvidia" in mods, "nouveau" in mods)
+    except OSError:
+        return (False, False)
+
+
+def _check_service_active(unit: str, user: bool = False) -> bool:
+    if shutil.which("systemctl") is None:
+        return False
+    cmd = ["systemctl"] + (["--user"] if user else []) + ["is-active", "--quiet", unit]
+    try:
+        return subprocess.run(cmd, capture_output=True, timeout=3.0, check=False).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def run_diagnostics(
+    cfg: Config,
+    gpu_index: Optional[int] = None,
+    cmd_runner: Callable[[Sequence[str]], subprocess.CompletedProcess[str]] = _run_cmd,
+    which_fn: Callable[[str], Optional[str]] = shutil.which,
+    pci_count_fn: Callable[[], int] = _detect_nvidia_pci,
+    drivers_fn: Callable[[], Tuple[bool, bool]] = _detect_kernel_drivers,
+    geteuid_fn: Callable[[], int] = os.geteuid,
+) -> List[dict]:
+    """Run comprehensive backend, driver, hardware, config, and daemon diagnostics."""
+    idx = cfg.gpu_index if gpu_index is None else gpu_index
+    checks: List[dict] = []
+
+    def add(name: str, status: str, detail: str, hint: str = "") -> None:
+        checks.append({"name": name, "status": status, "detail": detail, "hint": hint})
+
+    # 1. Python & curses
+    py_ok = sys.version_info >= (3, 9)
+    add(
+        "Python runtime",
+        "OK" if py_ok else "FAIL",
+        f"Python {sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
+        "" if py_ok else "Upgrade to Python 3.9 or newer.",
+    )
+    try:
+        import curses as _curses  # noqa: F401
+        add("curses TUI module", "OK", "stdlib curses available")
+    except ImportError as exc:
+        add("curses TUI module", "WARN", str(exc), "Install ncurses (Arch: ncurses, Debian/Ubuntu: libncursesw6).")
+
+    # 2. Config sanity
+    cfg_issues = validate_config(cfg)
+    add(
+        "Configuration",
+        "OK" if not cfg_issues else "FAIL",
+        f"release={cfg.release_temp_c:.0f} start={cfg.start_temp_c:.0f} hard={cfg.hard_temp_c:.0f} crit={cfg.critical_temp_c:.0f} C"
+        if not cfg_issues
+        else "; ".join(cfg_issues),
+        "" if not cfg_issues else "Fix thresholds/clock caps in gpu-throttle.conf.",
+    )
+
+    # 3. NVIDIA PCI device
+    pci_n = pci_count_fn()
+    add(
+        "NVIDIA PCI hardware",
+        "OK" if pci_n > 0 else "WARN",
+        f"{pci_n} NVIDIA PCI device(s) detected (vendor 0x10de)" if pci_n > 0 else "No NVIDIA PCI device visible",
+        "" if pci_n > 0 else "Check BIOS/hybrid GPU switch (Optimus/bbswitch/envycontrol/supergfxctl).",
+    )
+
+    # 4. Kernel driver
+    nv_loaded, nouveau_loaded = drivers_fn()
+    if nv_loaded:
+        add("Kernel driver", "OK", "proprietary 'nvidia' kernel module loaded")
+    elif nouveau_loaded:
+        add(
+            "Kernel driver",
+            "FAIL",
+            "'nouveau' open-source driver is loaded instead of 'nvidia'",
+            "Install proprietary NVIDIA drivers and blacklist nouveau (required for nvidia-smi clock clamping).",
+        )
+    else:
+        add(
+            "Kernel driver",
+            "FAIL",
+            "neither 'nvidia' nor 'nouveau' kernel module is loaded",
+            "Load driver ('sudo modprobe nvidia') or reinstall NVIDIA driver / DKMS package.",
+        )
+
+    # 5. nvidia-smi binary & telemetry schema
+    smi_path = which_fn("nvidia-smi")
+    if not smi_path:
+        code, summary, hint = classify_nvidia_smi_error(127, "", "", binary_path=None)
+        add("nvidia-smi binary", "FAIL", f"{code}: {summary}", hint)
+        add("Telemetry query", "FAIL", "skipped (nvidia-smi missing)", hint)
+        add("Supported clocks", "FAIL", "skipped (nvidia-smi missing)", hint)
+    else:
+        add("nvidia-smi binary", "OK", smi_path)
+        query = (
+            "name,temperature.gpu,pstate,"
+            "clocks.current.graphics,clocks.max.graphics,"
+            "clocks.current.memory,clocks.max.memory,"
+            "clocks_event_reasons.sw_thermal_slowdown,"
+            "clocks_event_reasons.hw_thermal_slowdown,"
+            "clocks_event_reasons.sw_power_cap"
+        )
+        try:
+            res = cmd_runner(
+                [smi_path, "-i", str(idx), f"--query-gpu={query}", "--format=csv,noheader,nounits"]
+            )
+            parts = [p.strip() for p in res.stdout.strip().splitlines()[0].split(",")] if res.stdout.strip() else []
+            temp = _parse_int(parts[1]) if len(parts) >= 2 else None
+            if res.returncode != 0 or len(parts) < 10 or temp is None:
+                code, summary, hint = classify_nvidia_smi_error(res.returncode, res.stdout, res.stderr, smi_path)
+                add("Telemetry query", "FAIL", f"{code}: {summary}", hint)
+            else:
+                add(
+                    "Telemetry query",
+                    "OK",
+                    f"{parts[0]} | {temp} C | {parts[2]} | GR {parts[3]}/{parts[4]} MHz | MEM {parts[5]}/{parts[6]} MHz",
+                )
+        except subprocess.TimeoutExpired:
+            code, summary, hint = classify_nvidia_smi_error(None, "", "", smi_path)
+            add("Telemetry query", "FAIL", f"{code}: {summary}", hint)
+
+        # Supported clocks
+        try:
+            cres = cmd_runner(
+                [smi_path, "-i", str(idx), "--query-supported-clocks=gr,mem", "--format=csv,noheader,nounits"]
+            )
+            if cres.returncode == 0 and cres.stdout.strip():
+                gr_vals, mem_vals = set(), set()
+                for line in cres.stdout.splitlines():
+                    p = [x.strip() for x in line.split(",")]
+                    if len(p) >= 2:
+                        gv, mv = _parse_int(p[0]), _parse_int(p[1])
+                        if gv is not None:
+                            gr_vals.add(gv)
+                        if mv is not None:
+                            mem_vals.add(mv)
+                if gr_vals:
+                    add(
+                        "Supported clocks",
+                        "OK",
+                        f"GR {len(gr_vals)} steps ({min(gr_vals)}-{max(gr_vals)} MHz), MEM {sorted(mem_vals)}",
+                    )
+                else:
+                    add(
+                        "Supported clocks",
+                        "WARN",
+                        "nvidia-smi returned no parseable clock table",
+                        "Daemon will fall back to SIGSTOP/SIGCONT duty-cycling if -lgc fails.",
+                    )
+            else:
+                add(
+                    "Supported clocks",
+                    "WARN",
+                    "clock table query unavailable",
+                    "Daemon will fall back to SIGSTOP/SIGCONT duty-cycling if clock locking is unsupported.",
+                )
+        except subprocess.TimeoutExpired:
+            add("Supported clocks", "FAIL", "clock table query timed out", "Check driver health / reboot.")
+
+    # 6. Privileges for clock locking
+    euid = geteuid_fn()
+    add(
+        "Clock-clamp privileges",
+        "OK" if euid == 0 else "WARN",
+        "running as root (hardware -lgc/-lmc enabled)" if euid == 0 else f"running unprivileged (euid={euid})",
+        "" if euid == 0 else "Use system service (sudo ./scripts/install.sh --system) for hardware clock clamping; user mode uses SIGSTOP/SIGCONT fallback.",
+    )
+
+    # 7. CPU thermal sensor
+    cpu_t = read_cpu_package_temp()
+    add(
+        "CPU thermal sensor",
+        "OK" if cpu_t is not None else "WARN",
+        f"{cpu_t} C" if cpu_t is not None else "no x86_pkg_temp/Tctl/k10temp sensor found",
+        "" if cpu_t is not None else "Optional; GPU monitoring and throttling still work normally.",
+    )
+
+    # 8. Daemon state & duplicate service check
+    sys_active = _check_service_active("gpu-throttle.service", user=False)
+    usr_active = _check_service_active("gpu-throttle-user.service", user=True)
+    if sys_active and usr_active:
+        add(
+            "Systemd services",
+            "WARN",
+            "BOTH system and user services are active!",
+            "Disable the redundant user service: ./scripts/uninstall.sh --user --purge",
+        )
+    elif sys_active:
+        add("Systemd services", "OK", "gpu-throttle.service (system) active")
+    elif usr_active:
+        add("Systemd services", "OK", "gpu-throttle-user.service (user) active")
+    else:
+        add(
+            "Systemd services",
+            "WARN",
+            "no gpu-throttle systemd service is currently active",
+            "Enable with 'sudo systemctl enable --now gpu-throttle.service' (or run ./scripts/install.sh).",
+        )
+
+    return checks
+
+
+def print_diagnostics(checks: List[dict], as_json: bool = False) -> int:
+    has_fail = any(c["status"] == "FAIL" for c in checks)
+    has_warn = any(c["status"] == "WARN" for c in checks)
+    if as_json:
+        print(
+            json.dumps(
+                {
+                    "version": __version__,
+                    "overall": "FAIL" if has_fail else ("WARN" if has_warn else "OK"),
+                    "checks": checks,
+                },
+                indent=2,
+            )
+        )
+    else:
+        print(f"=== GPU-Throttle Diagnostics (v{__version__}) ===")
+        for c in checks:
+            tag = f"[{c['status']:<4}]"
+            print(f"  {tag} {c['name']:<24} {c['detail']}")
+            if c.get("hint"):
+                print(f"         -> Hint: {c['hint']}")
+        overall = "FAIL" if has_fail else ("WARN" if has_warn else "OK")
+        print(f"\nOverall: {overall}")
+    return 1 if has_fail else 0
+
+
 def query_telemetry(gpu_index: int = 0) -> Telemetry:
+    smi_path = shutil.which("nvidia-smi")
+    if not smi_path:
+        code, summary, hint = classify_nvidia_smi_error(127, "", "", binary_path=None)
+        raise RuntimeError(f"{code}: {summary}. {hint}")
     query = (
         "name,temperature.gpu,pstate,"
         "clocks.current.graphics,clocks.max.graphics,"
@@ -243,18 +570,26 @@ def query_telemetry(gpu_index: int = 0) -> Telemetry:
         "clocks_event_reasons.hw_thermal_slowdown,"
         "clocks_event_reasons.sw_power_cap"
     )
-    res = _run_cmd(
-        ["nvidia-smi", "-i", str(gpu_index), f"--query-gpu={query}", "--format=csv,noheader,nounits"]
-    )
+    try:
+        res = _run_cmd(
+            [smi_path, "-i", str(gpu_index), f"--query-gpu={query}", "--format=csv,noheader,nounits"]
+        )
+    except subprocess.TimeoutExpired as exc:
+        code, summary, hint = classify_nvidia_smi_error(None, "", "", smi_path)
+        raise RuntimeError(f"{code}: {summary}. {hint}") from exc
+
     if res.returncode != 0 or not res.stdout.strip():
-        raise RuntimeError(f"nvidia-smi query failed: {res.stderr.strip() or res.stdout.strip()}")
+        code, summary, hint = classify_nvidia_smi_error(res.returncode, res.stdout, res.stderr, smi_path)
+        raise RuntimeError(f"{code}: {summary}. {hint}")
     parts = [p.strip() for p in res.stdout.strip().splitlines()[0].split(",")]
     if len(parts) < 10:
-        raise RuntimeError(f"Unexpected nvidia-smi CSV output: {res.stdout.strip()!r}")
+        code, summary, hint = classify_nvidia_smi_error(res.returncode, res.stdout, res.stderr, smi_path)
+        raise RuntimeError(f"{code}: {summary}. {hint}")
 
     temp = _parse_int(parts[1])
     if temp is None:
-        raise RuntimeError(f"Could not parse GPU temperature from {parts[1]!r}")
+        code, summary, hint = classify_nvidia_smi_error(res.returncode, res.stdout, res.stderr, smi_path)
+        raise RuntimeError(f"{code}: {summary}. {hint}")
 
     apps: List[ComputeApp] = []
     app_res = _run_cmd(
@@ -769,6 +1104,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="NVIDIA MX230 thermal throttling daemon")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--config", type=Path, default=None, help="Path to gpu-throttle.conf")
+    parser.add_argument("--doctor", action="store_true", help="Run backend/driver/nvidia-smi diagnostics and exit")
+    parser.add_argument("--json", action="store_true", help="Emit JSON output (with --doctor)")
     parser.add_argument("--dry-run", action="store_true", help="Log actions without clamping clocks or pausing PIDs")
     parser.add_argument("--once", action="store_true", help="Run a single poll step, print JSON, and exit")
     parser.add_argument("--user-mode", action="store_true", help="Use user-writable XDG state/log paths")
@@ -778,6 +1115,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
     cfg = load_config(args.config, user_mode=args.user_mode)
+    if args.doctor:
+        return print_diagnostics(run_diagnostics(cfg), as_json=args.json)
     logging.basicConfig(
         level=getattr(logging, cfg.log_level, logging.INFO),
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
