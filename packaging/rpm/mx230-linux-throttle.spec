@@ -1,5 +1,5 @@
 Name:           mx230-linux-throttle
-Version:        0.5.0
+Version:        0.6.0
 Release:        1%{?dist}
 Summary:        Thermal throttling daemon and curses TUI monitor for NVIDIA GeForce MX230
 License:        MIT
@@ -51,6 +51,11 @@ fi
 %{_unitdir}/gpu-throttle.service
 
 %changelog
+* Mon Dec 21 2026 tasmirz <https://github.com/tasmirz> - 0.6.0-1
+- Add thermald effectiveness verification in --doctor diagnostics
+- Add optional user-enableable CPU thermal throttling (intel_pstate/cpufreq + optional RAPL)
+- Add live TUI [c] CPU throttle toggle and status readout
+
 * Mon Dec 21 2026 tasmirz <https://github.com/tasmirz> - 0.5.0-1
 - Reorganize systemd units under packaging/systemd/
 - Add interactive Makefile hub, scripts/detect.sh, and scripts/menu.sh

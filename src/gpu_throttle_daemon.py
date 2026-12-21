@@ -34,7 +34,7 @@ import time
 from typing import Callable, Deque, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 LOG = logging.getLogger("gpu-throttle")
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 MODE_NORMAL = "NORMAL"
 MODE_THROTTLING = "THROTTLING"
@@ -148,6 +148,18 @@ class Config:
     critical_release_temp_c: float = 86.0
     protected_processes: Tuple[str, ...] = DEFAULT_PROTECTED
 
+    cpu_throttle_enabled: bool = False
+    cpu_release_temp_c: float = 78.0
+    cpu_start_temp_c: float = 82.0
+    cpu_hard_temp_c: float = 90.0
+    cpu_critical_temp_c: float = 95.0
+    cpu_start_perf_pct: int = 85
+    cpu_hard_perf_pct: int = 55
+    cpu_critical_perf_pct: int = 35
+    cpu_disable_turbo_at_hard: bool = True
+    cpu_hard_rapl_watts: float = 15.0
+    cpu_control_file: Optional[Path] = None
+
     state_file: Path = Path("/run/gpu-throttle/state.json")
     history_csv: Path = Path("/var/log/gpu-throttle/history.csv")
     active_profile_file: Optional[Path] = None
@@ -192,6 +204,15 @@ class Decision:
     target_mem_mhz: Optional[int]
     pause_fraction: float
     hold_pause: bool
+    reason: str
+
+
+@dataclasses.dataclass
+class CpuDecision:
+    mode: str  # DISABLED | NORMAL | THROTTLING | HARD_THROTTLE | CRITICAL
+    perf_pct: Optional[int]
+    disable_turbo: bool
+    rapl_watts: Optional[float]
     reason: str
 
 
@@ -314,6 +335,19 @@ def load_config(path: Optional[Path], user_mode: bool = False, profile_override:
             if raw_prot.strip():
                 cfg.protected_processes = tuple(p.strip() for p in raw_prot.split(",") if p.strip())
 
+        if parser.has_section("cpu_throttle"):
+            s = parser["cpu_throttle"]
+            cfg.cpu_throttle_enabled = s.getboolean("enable", cfg.cpu_throttle_enabled)
+            cfg.cpu_release_temp_c = s.getfloat("release_temp_c", cfg.cpu_release_temp_c)
+            cfg.cpu_start_temp_c = s.getfloat("start_temp_c", cfg.cpu_start_temp_c)
+            cfg.cpu_hard_temp_c = s.getfloat("hard_temp_c", cfg.cpu_hard_temp_c)
+            cfg.cpu_critical_temp_c = s.getfloat("critical_temp_c", cfg.cpu_critical_temp_c)
+            cfg.cpu_start_perf_pct = s.getint("start_perf_pct", cfg.cpu_start_perf_pct)
+            cfg.cpu_hard_perf_pct = s.getint("hard_perf_pct", cfg.cpu_hard_perf_pct)
+            cfg.cpu_critical_perf_pct = s.getint("critical_perf_pct", cfg.cpu_critical_perf_pct)
+            cfg.cpu_disable_turbo_at_hard = s.getboolean("disable_turbo_at_hard", cfg.cpu_disable_turbo_at_hard)
+            cfg.cpu_hard_rapl_watts = s.getfloat("hard_rapl_watts", cfg.cpu_hard_rapl_watts)
+
         if parser.has_section("logging"):
             s = parser["logging"]
             if s.get("state_file", "").strip():
@@ -337,6 +371,8 @@ def load_config(path: Optional[Path], user_mode: bool = False, profile_override:
 
     if cfg.active_profile_file is None:
         cfg.active_profile_file = cfg.state_file.parent / "active_profile"
+    if cfg.cpu_control_file is None:
+        cfg.cpu_control_file = cfg.active_profile_file.parent / "cpu_throttle_enabled"
 
     profiles = load_profiles(cfg.config_file, cfg.user_profiles_file)
     chosen = profile_override or cfg.active_profile
@@ -607,6 +643,19 @@ def validate_config(cfg: Config) -> List[str]:
         )
     if cfg.poll_interval_s < 0.2:
         issues.append(f"poll_interval_s ({cfg.poll_interval_s}) must be >= 0.2s.")
+    if cfg.cpu_throttle_enabled:
+        if not (cfg.cpu_release_temp_c < cfg.cpu_start_temp_c < cfg.cpu_hard_temp_c < cfg.cpu_critical_temp_c):
+            issues.append(
+                f"CPU thermal thresholds must satisfy release < start < hard < critical "
+                f"(got {cfg.cpu_release_temp_c}/{cfg.cpu_start_temp_c}/{cfg.cpu_hard_temp_c}/{cfg.cpu_critical_temp_c})."
+            )
+        if not (10 <= cfg.cpu_critical_perf_pct <= cfg.cpu_hard_perf_pct <= cfg.cpu_start_perf_pct <= 100):
+            issues.append(
+                f"CPU perf pct caps must satisfy 10 <= critical <= hard <= start <= 100 "
+                f"(got {cfg.cpu_critical_perf_pct}/{cfg.cpu_hard_perf_pct}/{cfg.cpu_start_perf_pct})."
+            )
+        if cfg.cpu_hard_rapl_watts < 0:
+            issues.append(f"cpu_hard_rapl_watts ({cfg.cpu_hard_rapl_watts}) must be >= 0.")
     return issues
 
 
@@ -643,6 +692,60 @@ def _check_service_active(unit: str, user: bool = False) -> bool:
         return False
 
 
+def _read_sys_int(path: Path) -> Optional[int]:
+    try:
+        return int(path.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+
+
+def _check_thermald(
+    cpu_temp_c: Optional[int],
+    is_active_fn: Callable[[str], bool] = lambda u: _check_service_active(u, user=False),
+    which_fn: Callable[[str], Optional[str]] = shutil.which,
+    sys_root: Path = Path("/sys"),
+    rapl_root: Path = Path("/sys/class/powercap"),
+) -> Tuple[str, str, str]:
+    """Verify whether thermald is active and actually throttling a hot CPU."""
+    active = is_active_fn("thermald")
+    installed = which_fn("thermald") is not None
+    pstate_dir = sys_root / "devices" / "system" / "cpu" / "intel_pstate"
+    max_perf = _read_sys_int(pstate_dir / "max_perf_pct")
+    no_turbo = _read_sys_int(pstate_dir / "no_turbo")
+    pl0_uw = _read_sys_int(rapl_root / "intel-rapl:0" / "constraint_0_power_limit_uw")
+    pl0_w = f"{pl0_uw / 1_000_000:.1f}W" if pl0_uw is not None and pl0_uw > 0 else "N/A"
+
+    if not active:
+        if installed:
+            return (
+                "WARN",
+                "thermald installed but not active",
+                "Start with 'sudo systemctl enable --now thermald' or enable optional CPU throttling ([cpu_throttle] enable = true or [c] in TUI).",
+            )
+        return (
+            "WARN",
+            "thermald not installed/active",
+            "Install thermald (Intel) or enable optional CPU throttling ([cpu_throttle] enable = true or [c] in TUI).",
+        )
+
+    parts = ["active"]
+    if max_perf is not None:
+        parts.append(f"max_perf={max_perf}%")
+    if no_turbo is not None:
+        parts.append(f"no_turbo={no_turbo}")
+    if pl0_w != "N/A":
+        parts.append(f"PL1={pl0_w}")
+    detail = ", ".join(parts)
+
+    if cpu_temp_c is not None and cpu_temp_c >= 90 and max_perf == 100 and no_turbo == 0:
+        return (
+            "WARN",
+            f"active but NOT throttling CPU at {cpu_temp_c}C ({detail})",
+            "thermald is running but leaving CPU unthrottled under heat. Optionally enable built-in CPU throttling: [cpu_throttle] enable = true, --cpu-throttle, or press [c] in TUI.",
+        )
+    return ("OK", detail, "")
+
+
 def run_diagnostics(
     cfg: Config,
     gpu_index: Optional[int] = None,
@@ -651,6 +754,10 @@ def run_diagnostics(
     pci_count_fn: Callable[[], int] = _detect_nvidia_pci,
     drivers_fn: Callable[[], Tuple[bool, bool]] = _detect_kernel_drivers,
     geteuid_fn: Callable[[], int] = os.geteuid,
+    cpu_temp_fn: Callable[[], Optional[int]] = read_cpu_package_temp,
+    thermald_active_fn: Optional[Callable[[str], bool]] = None,
+    sys_root: Path = Path("/sys"),
+    rapl_root: Path = Path("/sys/class/powercap"),
 ) -> List[dict]:
     idx = cfg.gpu_index if gpu_index is None else gpu_index
     checks: List[dict] = []
@@ -770,13 +877,23 @@ def run_diagnostics(
         "" if euid == 0 else "Use system service (sudo ./scripts/install.sh --system) for hardware clock clamping; user mode uses SIGSTOP/SIGCONT fallback.",
     )
 
-    cpu_t = read_cpu_package_temp()
+    cpu_t = cpu_temp_fn()
     add(
         "CPU thermal sensor",
         "OK" if cpu_t is not None else "WARN",
         f"{cpu_t} C" if cpu_t is not None else "no x86_pkg_temp/Tctl/k10temp sensor found",
         "" if cpu_t is not None else "Optional; GPU monitoring and throttling still work normally.",
     )
+
+    th_active_fn = thermald_active_fn or (lambda u: _check_service_active(u, user=False))
+    th_status, th_detail, th_hint = _check_thermald(
+        cpu_t,
+        is_active_fn=th_active_fn,
+        which_fn=which_fn,
+        sys_root=sys_root,
+        rapl_root=rapl_root,
+    )
+    add("thermald status", th_status, th_detail, th_hint)
 
     paste = analyze_thermal_paste(load_history_curve_samples(cfg.history_csv))
     p_st = "OK" if paste["status"] in ("HEALTHY", "COLLECTING") else "WARN"
@@ -993,6 +1110,230 @@ class ThermalController:
         )
 
 
+class CpuThermalController:
+    """Optional 4-stage hysteresis controller for CPU thermal throttling."""
+
+    def __init__(self, cfg: Config) -> None:
+        self.cfg = cfg
+        self.mode = MODE_NORMAL
+
+    def _ramp_perf(self, temp_c: float) -> int:
+        span = max(1e-6, self.cfg.cpu_hard_temp_c - self.cfg.cpu_start_temp_c)
+        frac = min(1.0, max(0.0, (temp_c - self.cfg.cpu_start_temp_c) / span))
+        raw = self.cfg.cpu_start_perf_pct + frac * (self.cfg.cpu_hard_perf_pct - self.cfg.cpu_start_perf_pct)
+        return max(10, min(100, int(round(raw))))
+
+    def evaluate(self, cpu_temp_c: Optional[float]) -> CpuDecision:
+        cfg = self.cfg
+        if not cfg.cpu_throttle_enabled:
+            self.mode = MODE_NORMAL
+            return CpuDecision("DISABLED", None, False, None, "cpu throttling disabled")
+        if cpu_temp_c is None:
+            return CpuDecision(self.mode, None, False, None, "no CPU sensor reading")
+
+        crit_release = max(cfg.cpu_release_temp_c, cfg.cpu_hard_temp_c - 4.0)
+        if cpu_temp_c >= cfg.cpu_critical_temp_c:
+            self.mode = MODE_CRITICAL
+        elif self.mode == MODE_CRITICAL:
+            if cpu_temp_c <= cfg.cpu_release_temp_c:
+                self.mode = MODE_NORMAL
+            elif cpu_temp_c <= crit_release:
+                self.mode = MODE_THROTTLING if cpu_temp_c < cfg.cpu_hard_temp_c else MODE_HARD
+        elif cpu_temp_c >= cfg.cpu_hard_temp_c:
+            self.mode = MODE_HARD
+        elif cpu_temp_c >= cfg.cpu_start_temp_c:
+            self.mode = MODE_THROTTLING
+        elif cpu_temp_c <= cfg.cpu_release_temp_c:
+            self.mode = MODE_NORMAL
+
+        if self.mode == MODE_NORMAL:
+            return CpuDecision(MODE_NORMAL, None, False, None, f"cpu {cpu_temp_c:.0f}C within safe range")
+        if self.mode == MODE_THROTTLING:
+            pct = self._ramp_perf(cpu_temp_c)
+            return CpuDecision(
+                MODE_THROTTLING,
+                pct,
+                False,
+                None,
+                f"cpu ramp {cpu_temp_c:.0f}C ({cfg.cpu_start_temp_c:.0f}-{cfg.cpu_hard_temp_c:.0f}C) -> {pct}%",
+            )
+        rapl = cfg.cpu_hard_rapl_watts if cfg.cpu_hard_rapl_watts > 0 else None
+        if self.mode == MODE_HARD:
+            return CpuDecision(
+                MODE_HARD,
+                cfg.cpu_hard_perf_pct,
+                cfg.cpu_disable_turbo_at_hard,
+                rapl,
+                f"cpu hard {cpu_temp_c:.0f}C >= {cfg.cpu_hard_temp_c:.0f}C -> {cfg.cpu_hard_perf_pct}%",
+            )
+        return CpuDecision(
+            MODE_CRITICAL,
+            cfg.cpu_critical_perf_pct,
+            cfg.cpu_disable_turbo_at_hard,
+            rapl,
+            f"cpu CRITICAL {cpu_temp_c:.0f}C >= {cfg.cpu_critical_temp_c:.0f}C -> {cfg.cpu_critical_perf_pct}%",
+        )
+
+
+class CpuActuator:
+    """Applies and restores CPU throttling via intel_pstate or cpufreq + optional RAPL."""
+
+    def __init__(
+        self,
+        dry_run: bool = False,
+        sys_root: Path = Path("/sys"),
+        rapl_root: Path = Path("/sys/class/powercap"),
+    ) -> None:
+        self.dry_run = dry_run
+        self.sys_root = sys_root
+        self.rapl_root = rapl_root
+
+        self.pstate_dir = sys_root / "devices" / "system" / "cpu" / "intel_pstate"
+        self.max_perf_path = self.pstate_dir / "max_perf_pct"
+        self.no_turbo_path = self.pstate_dir / "no_turbo"
+        self.cpu_dir = sys_root / "devices" / "system" / "cpu"
+        self.boost_path = self.cpu_dir / "cpufreq" / "boost"
+        self.rapl_pl0_path = rapl_root / "intel-rapl:0" / "constraint_0_power_limit_uw"
+
+        if self.max_perf_path.is_file():
+            self.backend = "intel_pstate"
+            self.available = True
+        elif list(self.cpu_dir.glob("cpu[0-9]*/cpufreq/scaling_max_freq")):
+            self.backend = "cpufreq"
+            self.available = True
+        else:
+            self.backend = "none"
+            self.available = False
+
+        self._orig_max_perf: Optional[str] = None
+        self._orig_no_turbo: Optional[str] = None
+        self._orig_boost: Optional[str] = None
+        self._orig_scaling_max: Dict[Path, str] = {}
+        self._orig_rapl_uw: Optional[str] = None
+        self._modified = False
+        self._did_write = False
+        self._err_logged = False
+
+        self.active_perf_pct: Optional[int] = None
+        self.turbo_disabled: bool = False
+        self.active_rapl_watts: Optional[float] = None
+
+    def _snapshot(self) -> None:
+        if self._modified:
+            return
+        try:
+            if self.backend == "intel_pstate":
+                if self.max_perf_path.is_file():
+                    self._orig_max_perf = self.max_perf_path.read_text(encoding="utf-8").strip()
+                if self.no_turbo_path.is_file():
+                    self._orig_no_turbo = self.no_turbo_path.read_text(encoding="utf-8").strip()
+            elif self.backend == "cpufreq":
+                for p in sorted(self.cpu_dir.glob("cpu[0-9]*/cpufreq/scaling_max_freq")):
+                    self._orig_scaling_max[p] = p.read_text(encoding="utf-8").strip()
+                if self.boost_path.is_file():
+                    self._orig_boost = self.boost_path.read_text(encoding="utf-8").strip()
+            if self.rapl_pl0_path.is_file():
+                self._orig_rapl_uw = self.rapl_pl0_path.read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            LOG.debug("Failed snapshotting CPU sysfs values: %s", exc)
+        self._modified = True
+
+    def _write_sys(self, path: Path, value: str) -> bool:
+        try:
+            path.write_text(f"{value}\n", encoding="utf-8")
+            self._did_write = True
+            return True
+        except OSError as exc:
+            if not self._err_logged:
+                LOG.warning("CPU throttling sysfs write unavailable (%s: %s).", path, exc)
+                self._err_logged = True
+            self.available = False
+            return False
+
+    def apply(self, decision: CpuDecision) -> None:
+        if decision.mode in ("DISABLED", MODE_NORMAL):
+            self.restore()
+            return
+        if not self.available:
+            return
+        if self.dry_run:
+            self.active_perf_pct = decision.perf_pct
+            self.turbo_disabled = decision.disable_turbo
+            self.active_rapl_watts = decision.rapl_watts
+            LOG.info(
+                "[DRY-RUN] Would apply CPU throttle (%s): perf=%s%% no_turbo=%s rapl=%sW",
+                self.backend, decision.perf_pct, decision.disable_turbo, decision.rapl_watts,
+            )
+            return
+
+        self._snapshot()
+
+        if self.backend == "intel_pstate" and decision.perf_pct is not None:
+            if not self._write_sys(self.max_perf_path, str(int(decision.perf_pct))):
+                return
+            if self.no_turbo_path.is_file():
+                self._write_sys(self.no_turbo_path, "1" if decision.disable_turbo else "0")
+        elif self.backend == "cpufreq" and decision.perf_pct is not None:
+            for p in sorted(self.cpu_dir.glob("cpu[0-9]*/cpufreq/scaling_max_freq")):
+                min_f = _read_sys_int(p.parent / "cpuinfo_min_freq") or 0
+                max_f = _read_sys_int(p.parent / "cpuinfo_max_freq") or 0
+                if max_f > min_f:
+                    target_f = int(round(min_f + (decision.perf_pct / 100.0) * (max_f - min_f)))
+                    if not self._write_sys(p, str(target_f)):
+                        return
+            if self.boost_path.is_file():
+                self._write_sys(self.boost_path, "0" if decision.disable_turbo else "1")
+
+        if decision.rapl_watts is not None and self.rapl_pl0_path.is_file():
+            target_uw = int(round(decision.rapl_watts * 1_000_000))
+            if not self._write_sys(self.rapl_pl0_path, str(target_uw)):
+                self.active_rapl_watts = None
+            else:
+                self.active_rapl_watts = decision.rapl_watts
+        else:
+            self.active_rapl_watts = None
+
+        self.active_perf_pct = decision.perf_pct
+        self.turbo_disabled = decision.disable_turbo
+
+    def restore(self) -> None:
+        if self.dry_run:
+            self.active_perf_pct = None
+            self.turbo_disabled = False
+            self.active_rapl_watts = None
+            return
+        if not self._modified or not self._did_write:
+            self._modified = False
+            self.active_perf_pct = None
+            self.turbo_disabled = False
+            self.active_rapl_watts = None
+            return
+        try:
+            if self._orig_max_perf is not None and self.max_perf_path.is_file():
+                self.max_perf_path.write_text(f"{self._orig_max_perf}\n", encoding="utf-8")
+            if self._orig_no_turbo is not None and self.no_turbo_path.is_file():
+                self.no_turbo_path.write_text(f"{self._orig_no_turbo}\n", encoding="utf-8")
+            for p, val in self._orig_scaling_max.items():
+                if p.is_file():
+                    p.write_text(f"{val}\n", encoding="utf-8")
+            if self._orig_boost is not None and self.boost_path.is_file():
+                self.boost_path.write_text(f"{self._orig_boost}\n", encoding="utf-8")
+            if self._orig_rapl_uw is not None and self.rapl_pl0_path.is_file():
+                self.rapl_pl0_path.write_text(f"{self._orig_rapl_uw}\n", encoding="utf-8")
+        except OSError as exc:
+            LOG.warning("Failed restoring original CPU sysfs settings: %s", exc)
+        self._orig_max_perf = None
+        self._orig_no_turbo = None
+        self._orig_boost = None
+        self._orig_scaling_max.clear()
+        self._orig_rapl_uw = None
+        self._modified = False
+        self._did_write = False
+        self.active_perf_pct = None
+        self.turbo_disabled = False
+        self.active_rapl_watts = None
+
+
 class GpuThrottleDaemon:
     def __init__(
         self,
@@ -1000,6 +1341,7 @@ class GpuThrottleDaemon:
         dry_run: bool = False,
         cmd_runner: Callable[[Sequence[str]], subprocess.CompletedProcess[str]] = _run_cmd,
         signal_sender: Callable[[int, int], None] = os.kill,
+        cpu_actuator: Optional[CpuActuator] = None,
     ) -> None:
         self.cfg = cfg
         self.dry_run = dry_run
@@ -1009,6 +1351,8 @@ class GpuThrottleDaemon:
         self.profiles = load_profiles(cfg.config_file, cfg.user_profiles_file)
         gr, mem = query_supported_clocks(cfg.gpu_index)
         self.controller = ThermalController(cfg, supported_gr=gr, supported_mem=mem)
+        self.cpu_controller = CpuThermalController(cfg)
+        self.cpu_actuator = cpu_actuator if cpu_actuator is not None else CpuActuator(dry_run=dry_run)
         self.clock_clamp_available = cfg.enable_clock_clamp
         self.mem_clamp_available = cfg.enable_mem_clamp
         self._clock_err_logged = False
@@ -1031,8 +1375,9 @@ class GpuThrottleDaemon:
         self._reload_requested = False
 
         LOG.info(
-            "Initialized gpu-throttle v%s (gpu=%d, mode=%s, profile=%s, dry_run=%s, gr_clocks=%d, mem_clocks=%s, start=%.0fC, hard=%.0fC, crit=%.0fC)",
-            __version__, cfg.gpu_index, cfg.mode, cfg.active_profile, dry_run,
+            "Initialized gpu-throttle v%s (gpu=%d, mode=%s, profile=%s, cpu_throttle=%s[%s], dry_run=%s, gr_clocks=%d, mem_clocks=%s, start=%.0fC, hard=%.0fC, crit=%.0fC)",
+            __version__, cfg.gpu_index, cfg.mode, cfg.active_profile,
+            cfg.cpu_throttle_enabled, self.cpu_actuator.backend, dry_run,
             len(gr), mem or "N/A", cfg.start_temp_c, cfg.hard_temp_c, cfg.critical_temp_c,
         )
 
@@ -1042,23 +1387,35 @@ class GpuThrottleDaemon:
             self.profiles = load_profiles(self.cfg.config_file, self.cfg.user_profiles_file)
             LOG.info("Reloaded profiles (%d available)", len(self.profiles))
         ctrl = self.cfg.active_profile_file
-        if ctrl is None or not ctrl.is_file():
-            return
-        try:
-            requested = ctrl.read_text(encoding="utf-8").strip()
-        except OSError:
-            return
-        if not requested or requested == self.cfg.active_profile:
-            return
-        self.profiles = load_profiles(self.cfg.config_file, self.cfg.user_profiles_file)
-        try:
-            apply_profile(self.cfg, requested, self.profiles)
-            LOG.info(
-                "Switched active profile to '%s' (start=%.0fC hard=%.0fC crit=%.0fC)",
-                requested, self.cfg.start_temp_c, self.cfg.hard_temp_c, self.cfg.critical_temp_c,
-            )
-        except ValueError as exc:
-            LOG.warning("Rejected profile switch to '%s': %s", requested, exc)
+        if ctrl is not None and ctrl.is_file():
+            try:
+                requested = ctrl.read_text(encoding="utf-8").strip()
+            except OSError:
+                requested = ""
+            if requested and requested != self.cfg.active_profile:
+                self.profiles = load_profiles(self.cfg.config_file, self.cfg.user_profiles_file)
+                try:
+                    apply_profile(self.cfg, requested, self.profiles)
+                    LOG.info(
+                        "Switched active profile to '%s' (start=%.0fC hard=%.0fC crit=%.0fC)",
+                        requested, self.cfg.start_temp_c, self.cfg.hard_temp_c, self.cfg.critical_temp_c,
+                    )
+                except ValueError as exc:
+                    LOG.warning("Rejected profile switch to '%s': %s", requested, exc)
+
+        cpu_ctrl = self.cfg.cpu_control_file
+        if cpu_ctrl is not None and cpu_ctrl.is_file():
+            try:
+                raw = cpu_ctrl.read_text(encoding="utf-8").strip().lower()
+            except OSError:
+                raw = ""
+            if raw in ("1", "true", "on", "yes") and not self.cfg.cpu_throttle_enabled:
+                self.cfg.cpu_throttle_enabled = True
+                LOG.info("CPU throttling ENABLED via control file %s", cpu_ctrl)
+            elif raw in ("0", "false", "off", "no") and self.cfg.cpu_throttle_enabled:
+                self.cfg.cpu_throttle_enabled = False
+                self.cpu_actuator.restore()
+                LOG.info("CPU throttling DISABLED via control file %s", cpu_ctrl)
 
     def _update_app_bottlenecks(self, tel: Telemetry, mode: str) -> None:
         now = time.monotonic()
@@ -1218,16 +1575,33 @@ class GpuThrottleDaemon:
         if prev_clock_avail and not self.clock_clamp_available:
             decision = self.controller.evaluate(telemetry.temp_c, clock_clamp_available=False)
         self._apply_duty_cycle(decision, telemetry.apps)
+        cpu_dec = self.cpu_controller.evaluate(telemetry.cpu_temp_c)
+        self.cpu_actuator.apply(cpu_dec)
+        self._last_cpu_decision = cpu_dec
         self._update_app_bottlenecks(telemetry, decision.mode)
         self._curve_samples.append(
             (float(telemetry.temp_c), telemetry.gpu_util_pct, telemetry.sw_thermal_active, telemetry.hw_thermal_active)
         )
         paste = analyze_thermal_paste(list(self._curve_samples))
-        self._write_state(telemetry, decision, paste)
+        self._write_state(telemetry, decision, paste, cpu_dec)
         self._append_history(telemetry, decision)
         return decision
 
-    def _write_state(self, tel: Telemetry, dec: Decision, paste: Dict) -> None:
+    def _cpu_state_dict(self, cpu_dec: CpuDecision) -> Dict:
+        return {
+            "enabled": self.cfg.cpu_throttle_enabled,
+            "available": self.cpu_actuator.available,
+            "backend": self.cpu_actuator.backend,
+            "mode": cpu_dec.mode,
+            "perf_pct": self.cpu_actuator.active_perf_pct,
+            "turbo_disabled": self.cpu_actuator.turbo_disabled,
+            "rapl_watts": self.cpu_actuator.active_rapl_watts,
+            "reason": cpu_dec.reason,
+        }
+
+    def _write_state(self, tel: Telemetry, dec: Decision, paste: Dict, cpu_dec: Optional[CpuDecision] = None) -> None:
+        if cpu_dec is None:
+            cpu_dec = getattr(self, "_last_cpu_decision", CpuDecision("DISABLED", None, False, None, "cpu throttling disabled"))
         payload = {
             "version": __version__,
             "timestamp": tel.timestamp,
@@ -1256,6 +1630,7 @@ class GpuThrottleDaemon:
             "active_mem_cap_mhz": self.active_mem_cap,
             "pause_fraction": dec.pause_fraction,
             "paused_pids": sorted(self.paused_pids),
+            "cpu_throttle": self._cpu_state_dict(cpu_dec),
             "paste_health": paste,
             "apps": [dataclasses.asdict(a) for a in tel.apps],
             "thresholds": {
@@ -1324,8 +1699,9 @@ class GpuThrottleDaemon:
             path.write_text("\n".join(kept) + "\n", encoding="utf-8")
 
     def cleanup(self) -> None:
-        LOG.info("Cleaning up: resuming paused processes and resetting GPU clocks...")
+        LOG.info("Cleaning up: resuming paused processes, restoring CPU settings, and resetting GPU clocks...")
         self._resume_all()
+        self.cpu_actuator.restore()
         if not self.dry_run:
             if self.active_gr_cap is not None or self.clock_clamp_available:
                 self._run(["nvidia-smi", "-i", str(self.cfg.gpu_index), "-rgc"])
@@ -1372,6 +1748,7 @@ class GpuThrottleDaemon:
                                 "target_gr_mhz": dec.target_gr_mhz,
                                 "target_mem_mhz": dec.target_mem_mhz,
                                 "pause_fraction": dec.pause_fraction,
+                                "cpu_throttle": self._cpu_state_dict(getattr(self, "_last_cpu_decision", CpuDecision("DISABLED", None, False, None, ""))),
                                 "paste_health": paste,
                                 "reason": dec.reason,
                                 "dry_run": self.dry_run,
@@ -1402,6 +1779,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--dry-run", action="store_true", help="Log actions without clamping clocks or pausing PIDs")
     parser.add_argument("--once", action="store_true", help="Run a single poll step, print JSON, and exit")
     parser.add_argument("--user-mode", action="store_true", help="Single-user mode with XDG paths and UID scoping")
+    parser.add_argument("--cpu-throttle", action="store_true", help="Enable optional CPU thermal throttling (overrides config)")
+    parser.add_argument("--no-cpu-throttle", action="store_true", help="Disable optional CPU thermal throttling (overrides config)")
     return parser.parse_args(argv)
 
 
@@ -1420,6 +1799,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 )
         return 0
     cfg = load_config(args.config, user_mode=args.user_mode, profile_override=args.profile)
+    if args.cpu_throttle:
+        cfg.cpu_throttle_enabled = True
+    elif args.no_cpu_throttle:
+        cfg.cpu_throttle_enabled = False
     if args.doctor:
         return print_diagnostics(run_diagnostics(cfg), as_json=args.json)
     logging.basicConfig(

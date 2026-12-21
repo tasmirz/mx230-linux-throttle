@@ -20,7 +20,7 @@ import sys
 import time
 from typing import Deque, Dict, List, Optional, Tuple
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 BUILTIN_PROFILES: Dict[str, Dict[str, float]] = {
     "balanced": {
@@ -235,6 +235,95 @@ def activate_profile(name: str, state_file: Optional[Path]) -> Tuple[bool, str]:
         except OSError:
             continue
     return False, f"Permission denied writing control file (try: sudo gpu-throttle-monitor)"
+
+
+def toggle_cpu_throttle(enable: bool, state_file: Optional[Path]) -> Tuple[bool, str]:
+    targets = []
+    if state_file is not None:
+        targets.append(state_file.parent / "cpu_throttle_enabled")
+    xdg_runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/tmp/gpu-throttle-{os.getuid()}"
+    if os.geteuid() == 0:
+        targets.append(Path("/run/gpu-throttle/cpu_throttle_enabled"))
+    targets.append(Path(xdg_runtime) / "gpu-throttle" / "cpu_throttle_enabled")
+
+    val = "1" if enable else "0"
+    label = "ON" if enable else "OFF"
+    for path in targets:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(val + "\n", encoding="utf-8")
+            return True, f"CPU throttle {label} ({path})"
+        except OSError:
+            continue
+    return False, "Permission denied writing CPU control file (try: sudo gpu-throttle-monitor)"
+
+
+def _read_sys_int(path: Path) -> Optional[int]:
+    try:
+        return int(path.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+
+
+def _check_thermald(
+    cpu_temp_c: Optional[int],
+    sys_root: Path = Path("/sys"),
+    rapl_root: Path = Path("/sys/class/powercap"),
+) -> Tuple[str, str, str]:
+    active = False
+    if shutil.which("systemctl") is not None:
+        try:
+            active = subprocess.run(
+                ["systemctl", "is-active", "--quiet", "thermald"],
+                capture_output=True, timeout=3.0, check=False,
+            ).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            active = False
+    installed = shutil.which("thermald") is not None
+    pstate_dir = sys_root / "devices" / "system" / "cpu" / "intel_pstate"
+    max_perf = _read_sys_int(pstate_dir / "max_perf_pct")
+    no_turbo = _read_sys_int(pstate_dir / "no_turbo")
+    pl0_uw = _read_sys_int(rapl_root / "intel-rapl:0" / "constraint_0_power_limit_uw")
+    pl0_w = f"{pl0_uw / 1_000_000:.1f}W" if pl0_uw is not None and pl0_uw > 0 else "N/A"
+    if not active:
+        if installed:
+            return ("WARN", "thermald installed but not active", "Run 'sudo systemctl enable --now thermald' or press [c] for optional CPU throttling.")
+        return ("WARN", "thermald not installed/active", "Install thermald (Intel) or press [c] for optional CPU throttling.")
+    parts = ["active"]
+    if max_perf is not None:
+        parts.append(f"max_perf={max_perf}%")
+    if no_turbo is not None:
+        parts.append(f"no_turbo={no_turbo}")
+    if pl0_w != "N/A":
+        parts.append(f"PL1={pl0_w}")
+    detail = ", ".join(parts)
+    if cpu_temp_c is not None and cpu_temp_c >= 90 and max_perf == 100 and no_turbo == 0:
+        return (
+            "WARN",
+            f"active but NOT throttling CPU at {cpu_temp_c}C ({detail})",
+            "Optionally enable built-in CPU throttling: [cpu_throttle] enable = true, --cpu-throttle, or press [c].",
+        )
+    return ("OK", detail, "")
+
+
+def _format_cpu_throttle_tag(state: Optional[Dict], active: bool) -> Tuple[str, str]:
+    if not (state and active):
+        return ("n/a", "off")
+    cpu = state.get("cpu_throttle") or {}
+    if not cpu.get("enabled"):
+        return ("OFF", "off")
+    if not cpu.get("available", True):
+        return ("UNAVAIL", "warn")
+    mode = str(cpu.get("mode", "NORMAL"))
+    pct = cpu.get("perf_pct")
+    if mode in ("NORMAL", "DISABLED") or pct is None:
+        return ("ON/OK", "ok")
+    tag = f"{pct}%"
+    if cpu.get("turbo_disabled"):
+        tag += " no-turbo"
+    if cpu.get("rapl_watts"):
+        tag += f" {cpu['rapl_watts']:.0f}W"
+    return (tag, "hot" if mode in ("HARD_THROTTLE", "CRITICAL") else "warn")
 
 
 def read_cpu_package_temp() -> Optional[int]:
@@ -484,6 +573,9 @@ def run_diagnostics(gpu_index: int = 0) -> List[Dict]:
     cpu_t = read_cpu_package_temp()
     add("CPU sensor", "OK" if cpu_t is not None else "WARN", f"{cpu_t} C" if cpu_t is not None else "not found")
 
+    th_st, th_detail, th_hint = _check_thermald(cpu_t)
+    add("thermald", th_st, th_detail, th_hint)
+
     state, active = load_daemon_state(None)
     if state and active:
         add("Daemon state", "OK", f"{state.get('mode')} | profile={state.get('active_profile', 'balanced')} | age={state.get('_age_s')}s")
@@ -534,7 +626,8 @@ def render_plain(tel: Telemetry, state: Optional[Dict], active: bool, history: D
     ]
     if state and active:
         paste = state.get("paste_health") or {}
-        lines.append(f"Daemon: {state.get('mode')} (cap={state.get('active_gr_cap_mhz') or 'none'} MHz, paste={paste.get('status', 'COLLECTING')})")
+        cpu_tag, _ = _format_cpu_throttle_tag(state, active)
+        lines.append(f"Daemon: {state.get('mode')} (cap={state.get('active_gr_cap_mhz') or 'none'} MHz, cpu={cpu_tag}, paste={paste.get('status', 'COLLECTING')})")
         if paste.get("warning"):
             lines.append(c(YELLOW, f"Warning: {paste['warning']}"))
     lines.append("Active GPU Compute Processes:")
@@ -632,6 +725,7 @@ def _draw_tui(
     curve_paste: Dict,
     interval_s: float,
     paused: bool,
+    notice: str = "",
 ) -> None:
     stdscr.erase()
     max_y, max_x = stdscr.getmaxyx()
@@ -762,11 +856,21 @@ def _draw_tui(
         _safe_add_clipped(stdscr, flags_row, fx, inner_right, "NONE", curses.color_pair(CP_GREEN) | curses.A_BOLD)
 
     if state and active:
-        _safe_add_clipped(
-            stdscr, clk_top + 4, inner_left, inner_right,
-            f"Daemon: {state.get('run_mode', 'multi-user')} • clamp={'on' if state.get('clock_clamp_available', True) else 'fallback'} • duty={float(state.get('pause_fraction', 0)):.0%} • {state.get('reason', '')}",
-            dim_attr,
-        )
+        cpu_tag, cpu_level = _format_cpu_throttle_tag(state, active)
+        line_attr = dim_attr
+        if notice:
+            info_text = notice
+            line_attr = curses.color_pair(CP_YELLOW if "Denied" in notice or "Permission" in notice else CP_CYAN) | curses.A_BOLD
+        else:
+            info_text = (
+                f"Daemon: {state.get('run_mode', 'multi-user')} • clamp={'on' if state.get('clock_clamp_available', True) else 'fallback'}"
+                f" • duty={float(state.get('pause_fraction', 0)):.0%} • CPU:{cpu_tag} • {state.get('reason', '')}"
+            )
+            if cpu_level == "hot":
+                line_attr = curses.color_pair(CP_RED) | curses.A_BOLD
+            elif cpu_level == "warn":
+                line_attr = curses.color_pair(CP_YELLOW)
+        _safe_add_clipped(stdscr, clk_top + 4, inner_left, inner_right, info_text, line_attr)
     elif state:
         _safe_add_clipped(stdscr, clk_top + 4, inner_left, inner_right, f"Daemon STALE ({state.get('_age_s', '?')}s ago) — check systemctl status gpu-throttle.service", curses.color_pair(CP_YELLOW))
     else:
@@ -798,13 +902,13 @@ def _draw_tui(
     footer_attr = curses.color_pair(CP_HEADER)
     _safe_add(stdscr, max_y - 1, 0, " " * max_x, footer_attr)
     status_tag = "PAUSED" if paused else f"{interval_s:.1f}s"
-    left_keys = " [q]Quit [p]Pause [f]Profiles [d]Diag [+/-]Spd [r]Refresh"
+    left_keys = " [q]Quit [p]Pause [c]CPU [f]Profiles [d]Diag [+/-]Spd [r]Refresh"
     right_tag = f"{status_tag} "
     if max_x >= len(left_keys) + len(right_tag) + 1:
         _safe_add(stdscr, max_y - 1, 0, left_keys, footer_attr | curses.A_BOLD)
         _safe_add(stdscr, max_y - 1, max_x - len(right_tag), right_tag, footer_attr)
     else:
-        _safe_add_clipped(stdscr, max_y - 1, 0, max_x - len(right_tag) - 1, " [q]Q [f]Prof [d]Diag [p]P [r]R", footer_attr | curses.A_BOLD)
+        _safe_add_clipped(stdscr, max_y - 1, 0, max_x - len(right_tag) - 1, " [q]Q [c]CPU [f]Prof [d]Diag [r]R", footer_attr | curses.A_BOLD)
         _safe_add(stdscr, max_y - 1, max(0, max_x - len(right_tag)), right_tag, footer_attr)
     stdscr.refresh()
 
@@ -915,6 +1019,7 @@ def run_tui(args: argparse.Namespace) -> int:
         profiles = load_profiles()
         prof_names = sorted(profiles)
         prof_sel, prof_msg = 0, ""
+        notice_msg, notice_until = "", 0.0
         last_poll, tel, err, state, active, dirty = 0.0, None, None, None, False, True
 
         while True:
@@ -955,7 +1060,8 @@ def run_tui(args: argparse.Namespace) -> int:
                     dirty = True
 
                 if dirty:
-                    _draw_tui(stdscr, tel, err, state, active, history, analyze_thermal_paste(list(curve)), interval, paused)
+                    active_notice = notice_msg if time.monotonic() < notice_until else ""
+                    _draw_tui(stdscr, tel, err, state, active, history, analyze_thermal_paste(list(curve)), interval, paused, active_notice)
                     dirty = False
 
             try:
@@ -1027,6 +1133,16 @@ def run_tui(args: argparse.Namespace) -> int:
                     dirty = True
             elif ch in (ord("p"), ord("P"), ord(" ")) and view == "main":
                 paused = not paused
+                dirty = True
+            elif ch in (ord("c"), ord("C")) and view == "main":
+                cur_on = bool(((state or {}).get("cpu_throttle") or {}).get("enabled", False))
+                ok, msg = toggle_cpu_throttle(not cur_on, args.state_file)
+                notice_msg = msg if ok else f"Error: {msg}"
+                notice_until = time.monotonic() + 4.0
+                if ok and state is not None:
+                    cpu_d = dict(state.get("cpu_throttle") or {})
+                    cpu_d["enabled"] = not cur_on
+                    state["cpu_throttle"] = cpu_d
                 dirty = True
             elif ch in (ord("+"), ord("=")) and view == "main":
                 interval = max(0.5, round(interval - 0.5, 1))

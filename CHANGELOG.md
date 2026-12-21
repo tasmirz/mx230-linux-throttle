@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-21
+
+### Added
+- **`thermald` effectiveness diagnostics (`--doctor`)**: checks whether `thermald.service` is active and compares it against live CPU package temperature, `intel_pstate` (`max_perf_pct`, `no_turbo`), and Intel RAPL PL1. Warns when `thermald` is missing/inactive or running while leaving a hot CPU (`>= 90°C`) unthrottled.
+- **Optional CPU thermal throttling (disabled by default)**:
+  - `[cpu_throttle]` section in `config/gpu-throttle.conf` (`enable = false`, 4-stage hysteresis curve `78/82/90/95°C`, perf caps `85/55/35%`, `disable_turbo_at_hard = true`, `hard_rapl_watts = 15`).
+  - `CpuThermalController` and `CpuActuator` auto-selecting `intel_pstate` or generic `cpufreq` fallback plus optional Intel RAPL PL1 cap. Snapshots original sysfs values and restores them cleanly on `NORMAL`, disable, and daemon shutdown.
+  - CLI overrides `--cpu-throttle` and `--no-cpu-throttle`.
+  - Live hot-toggle via `cpu_throttle_enabled` control file and **`[c]`** hotkey in the `curses` TUI, plus CPU throttle status in the TUI, `--once`, and `state.json`.
+- Added unit tests in `tests/test_cpu_throttle.py`.
+
 ## [0.5.0] - 2026-12-21
 
 ### Changed

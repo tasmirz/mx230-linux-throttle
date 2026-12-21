@@ -1,6 +1,6 @@
 pkgbase = mx230-linux-throttle
 	pkgdesc = Thermal throttling daemon, systemd services, and curses TUI monitor for NVIDIA GeForce MX230 on Linux
-	pkgver = 0.5.0
+	pkgver = 0.6.0
 	pkgrel = 1
 	url = https://github.com/tasmirz/mx230-linux-throttle
 	install = mx230-linux-throttle.install
@@ -10,7 +10,7 @@ pkgbase = mx230-linux-throttle
 	optdepends = nvidia-utils: NVIDIA driver and nvidia-smi for telemetry and clock clamping
 	optdepends = systemd: automatic background throttling service
 	backup = etc/gpu-throttle/gpu-throttle.conf
-	source = mx230-linux-throttle-0.5.0.tar.gz::https://github.com/tasmirz/mx230-linux-throttle/archive/refs/tags/v0.5.0.tar.gz
+	source = mx230-linux-throttle-0.6.0.tar.gz::https://github.com/tasmirz/mx230-linux-throttle/archive/refs/tags/v0.6.0.tar.gz
 	sha256sums = SKIP
 
 pkgname = mx230-linux-throttle

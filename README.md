@@ -1,6 +1,6 @@
 # mx230-linux-throttle
 
-[![Version](https://img.shields.io/badge/version-0.5.0-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.6.0-blue.svg)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Python >= 3.9](https://img.shields.io/badge/python-%3E%3D3.9-brightgreen.svg)](pyproject.toml)
 [![Zero pip deps](https://img.shields.io/badge/dependencies-zero%20pip%20deps-orange.svg)](#requirements--dependencies)
@@ -106,7 +106,7 @@ sudo systemctl enable --now gpu-throttle.service
 ### Debian / Ubuntu / Pop!_OS / Linux Mint (`.deb`)
 ```bash
 # Install release .deb directly:
-sudo apt install ./mx230-linux-throttle_0.5.0_all.deb
+sudo apt install ./mx230-linux-throttle_0.6.0_all.deb
 sudo systemctl enable --now gpu-throttle.service
 
 # Or build locally:
@@ -115,7 +115,7 @@ make deb
 
 ### Fedora / RHEL / Rocky / Alma / openSUSE (`.spec`)
 ```bash
-rpmbuild -ta mx230-linux-throttle-0.5.0.tar.gz   # or build with packaging/rpm/mx230-linux-throttle.spec
+rpmbuild -ta mx230-linux-throttle-0.6.0.tar.gz   # or build with packaging/rpm/mx230-linux-throttle.spec
 sudo dnf install ~/rpmbuild/RPMS/noarch/mx230-linux-throttle-*.rpm
 sudo systemctl enable --now gpu-throttle.service
 ```
@@ -178,6 +178,7 @@ gpu-throttle-monitor --doctor --json
 ### TUI Hotkeys
 - `q` / `Esc`: Quit (or close overlay)
 - `p` / `Space`: Pause / resume polling
+- `c`: Toggle **optional CPU thermal throttling** live (off by default)
 - `f`: Open **Thermal Profiles** menu (`Up/Down`, `Enter` activate, `n` create custom profile)
 - `d`: Toggle **Backend & System Diagnostics** view (includes load–temp paste curve)
 - `+` / `-`: Adjust refresh interval (`0.5s – 5.0s`)
@@ -190,6 +191,14 @@ gpu-throttle-daemon --list-profiles
 gpu-throttle-daemon --config config/gpu-throttle.conf --profile silent --dry-run --once
 ```
 Add custom `[profile:my_profile]` sections in `/etc/gpu-throttle/gpu-throttle.conf` or `~/.config/gpu-throttle/profiles.conf`, or press **`f` → `n`** inside `gpu-throttle-monitor`.
+
+### Optional CPU Thermal Throttling & `thermald` Diagnostics
+CPU throttling is **disabled by default** so it never conflicts with a working `thermald` setup. If `make doctor` (or `[d]` in the TUI) warns that `thermald` is missing, inactive, or leaving a hot CPU (`>= 90°C`) unthrottled, you can opt in via any of:
+- **Config** (`config/gpu-throttle.conf` / `/etc/gpu-throttle/gpu-throttle.conf`): set `enable = true` under `[cpu_throttle]`
+- **CLI**: `sudo gpu-throttle-daemon --cpu-throttle` (or `--no-cpu-throttle`)
+- **Live TUI**: press **`c`** inside `gpu-throttle-monitor` (writes the `cpu_throttle_enabled` control file)
+
+It prefers `intel_pstate` (`max_perf_pct`, `no_turbo`) with a generic `cpufreq` (`scaling_max_freq`, `boost`) fallback plus an optional Intel RAPL PL1 cap (`hard_rapl_watts`), and automatically restores the original sysfs values when the CPU cools down, when toggled off, or when the daemon exits.
 
 ## Easy Universal Uninstall (Packaged & Non-Packaged)
 
@@ -204,8 +213,8 @@ Add custom `[profile:my_profile]` sections in `/etc/gpu-throttle/gpu-throttle.co
 Follows [Semantic Versioning](https://semver.org/) across `VERSION`, `pyproject.toml`, `src/*.py`, `packaging/arch/PKGBUILD`, `.SRCINFO`, `packaging/rpm/mx230-linux-throttle.spec`, `flake.nix`, and `CHANGELOG.md`.
 
 ```bash
-./scripts/release.sh 0.5.0 --dry-run
-./scripts/release.sh 0.5.0
+./scripts/release.sh 0.6.0 --dry-run
+./scripts/release.sh 0.6.0
 ```
 
 ## Running Tests

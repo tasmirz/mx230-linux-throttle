@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mx230-linux-throttle"
-version = "0.5.0"
+version = "0.6.0"
 description = "Thermal throttling daemon, systemd services, and curses TUI monitor for NVIDIA GeForce MX230 on Linux"
 readme = "README.md"
 license = {text = "MIT"}
