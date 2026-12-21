@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+MODE=""
+DRY_RUN=0
+
+usage() {
+  cat <<EOF
+Usage: $(basename "$0") [--system | --user] [--dry-run]
+
+Modes:
+  --system   Install system-wide (requires root; enables GPU clock locking)
+  --user     Install for current user only (no root; uses SIGSTOP/SIGCONT fallback)
+  --dry-run  Print actions without modifying the system
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --system) MODE="system"; shift ;;
+    --user) MODE="user"; shift ;;
+    --dry-run) DRY_RUN=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown argument: $1" >&2; usage; exit 1 ;;
+  esac
+done
+
+if [[ -z "${MODE}" ]]; then
+  if [[ "${EUID}" -eq 0 ]]; then
+    MODE="system"
+  else
+    MODE="user"
+  fi
+fi
+
+run() {
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    echo "[DRY-RUN] $*"
+  else
+    "$@"
+  fi
+}
+
+if [[ "${MODE}" == "system" ]]; then
+  if [[ "${DRY_RUN}" -eq 0 && "${EUID}" -ne 0 ]]; then
+    echo "Error: --system installation requires root (run with sudo)." >&2
+    exit 1
+  fi
+  echo "Installing gpu-throttle in SYSTEM mode..."
+  run install -d /etc/gpu-throttle /var/log/gpu-throttle
+  run install -m 0755 "${REPO_DIR}/src/gpu_throttle_daemon.py" /usr/local/bin/gpu-throttle-daemon
+  run install -m 0755 "${REPO_DIR}/src/gpu_monitor.py" /usr/local/bin/gpu-throttle-monitor
+  if [[ "${DRY_RUN}" -eq 1 || ! -f /etc/gpu-throttle/gpu-throttle.conf ]]; then
+    run install -m 0644 "${REPO_DIR}/config/gpu-throttle.conf" /etc/gpu-throttle/gpu-throttle.conf
+  else
+    echo "Preserving existing /etc/gpu-throttle/gpu-throttle.conf"
+  fi
+  run install -m 0644 "${REPO_DIR}/systemd/gpu-throttle.service" /etc/systemd/system/gpu-throttle.service
+  run systemctl daemon-reload
+  run systemctl enable --now gpu-throttle.service
+  echo "Done! Check status with: sudo systemctl status gpu-throttle.service"
+  echo "Live monitor: gpu-throttle-monitor --watch"
+else
+  echo "Installing gpu-throttle in USER mode..."
+  BIN_DIR="${HOME}/.local/bin"
+  CFG_DIR="${HOME}/.config/gpu-throttle"
+  STATE_DIR="${XDG_STATE_HOME:-${HOME}/.local/state}/gpu-throttle"
+  UNIT_DIR="${HOME}/.config/systemd/user"
+
+  run install -d "${BIN_DIR}" "${CFG_DIR}" "${STATE_DIR}" "${UNIT_DIR}"
+  run install -m 0755 "${REPO_DIR}/src/gpu_throttle_daemon.py" "${BIN_DIR}/gpu-throttle-daemon"
+  run install -m 0755 "${REPO_DIR}/src/gpu_monitor.py" "${BIN_DIR}/gpu-throttle-monitor"
+  if [[ "${DRY_RUN}" -eq 1 || ! -f "${CFG_DIR}/gpu-throttle.conf" ]]; then
+    run install -m 0644 "${REPO_DIR}/config/gpu-throttle.conf" "${CFG_DIR}/gpu-throttle.conf"
+  else
+    echo "Preserving existing ${CFG_DIR}/gpu-throttle.conf"
+  fi
+  run install -m 0644 "${REPO_DIR}/systemd/gpu-throttle-user.service" "${UNIT_DIR}/gpu-throttle-user.service"
+  run systemctl --user daemon-reload
+  run systemctl --user enable --now gpu-throttle-user.service
+  echo "Done! Check status with: systemctl --user status gpu-throttle-user.service"
+  echo "Live monitor: ${BIN_DIR}/gpu-throttle-monitor --watch"
+fi

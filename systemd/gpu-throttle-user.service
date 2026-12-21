@@ -1,0 +1,13 @@
+[Unit]
+Description=NVIDIA GeForce MX230 Thermal Throttling Daemon (User Mode)
+After=default.target
+ConditionPathExists=/usr/bin/nvidia-smi
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/.local/bin/gpu-throttle-daemon --user-mode --config %h/.config/gpu-throttle/gpu-throttle.conf
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
