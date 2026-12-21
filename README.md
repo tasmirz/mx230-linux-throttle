@@ -33,37 +33,6 @@ make uninstall-purge   # Remove everything including configs, logs, and state
 make test              # Run unit tests and shell syntax checks
 ```
 
-## Repository Structure
-
-```text
-mx230-linux-throttle/
-├── Makefile                  # Interactive hub (default) & unified build/install targets
-├── VERSION                   # Single source of truth (SemVer)
-├── pyproject.toml            # Python packaging metadata (zero third-party deps)
-├── flake.nix                 # Nix package & NixOS module
-├── config/
-│   └── gpu-throttle.conf     # Default thermal curve & profile configuration
-├── src/
-│   ├── gpu_throttle_daemon.py  # Standalone thermal throttling daemon
-│   └── gpu_monitor.py          # Standalone curses TUI & diagnostic monitor
-├── scripts/
-│   ├── detect.sh             # Distro, package manager, init, GPU & install detector
-│   ├── menu.sh               # Interactive terminal hub launched by `make`
-│   ├── install.sh            # Installer (--auto, --system, --user, --openrc)
-│   ├── uninstall.sh          # Universal uninstaller (packaged & manual)
-│   ├── doctor.sh             # Backend & nvidia-smi diagnostic wrapper
-│   ├── status.sh             # Service status, logs, and snapshot
-│   ├── check_deps.sh         # Runtime dependency checker
-│   └── release.sh            # Version bump, test, tag, and push helper
-├── packaging/
-│   ├── arch/                 # Arch PKGBUILD, .SRCINFO, .install hook
-│   ├── deb/                  # Debian/Ubuntu .deb builder
-│   ├── rpm/                  # Fedora/RHEL/openSUSE .spec
-│   ├── systemd/              # System & user systemd unit files
-│   └── openrc/               # OpenRC init script
-└── tests/                    # Pure stdlib unit test suite
-```
-
 ## Requirements & Dependencies
 
 **Zero third-party Python packages** — everything uses the Python standard library.
