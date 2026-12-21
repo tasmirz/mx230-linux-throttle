@@ -20,7 +20,7 @@ import sys
 import time
 from typing import Deque, Dict, List, Optional, Tuple
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 BUILTIN_PROFILES: Dict[str, Dict[str, float]] = {
     "balanced": {

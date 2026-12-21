@@ -1,5 +1,5 @@
 Name:           mx230-linux-throttle
-Version:        0.4.0
+Version:        0.5.0
 Release:        1%{?dist}
 Summary:        Thermal throttling daemon and curses TUI monitor for NVIDIA GeForce MX230
 License:        MIT
@@ -51,6 +51,11 @@ fi
 %{_unitdir}/gpu-throttle.service
 
 %changelog
+* Mon Dec 21 2026 tasmirz <https://github.com/tasmirz> - 0.5.0-1
+- Reorganize systemd units under packaging/systemd/
+- Add interactive Makefile hub, scripts/detect.sh, and scripts/menu.sh
+- Add --auto and --openrc install modes
+
 * Mon Dec 21 2026 tasmirz <https://github.com/tasmirz> - 0.2.0-1
 - Cross-distro packaging: Arch PKGBUILD, Debian .deb, Fedora/RHEL RPM spec, OpenRC, Nix flake, Makefile
 - v0.1.0 thermal daemon, systemd units, and curses TUI monitor

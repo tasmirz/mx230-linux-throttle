@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-21
+
+### Changed
+- **Repository reorganization**: moved `systemd/` unit files into `packaging/systemd/` so all packaging and init-system definitions live together under `packaging/{arch,deb,rpm,systemd,openrc}/`.
+- **Interactive `Makefile` hub**: running `make` on a TTY now opens `scripts/menu.sh` with auto-detected distro, package manager, init system, GPU, and installation status; non-interactive `make` prints `make help` and `scripts/detect.sh` cleanly.
+- **Expanded `Makefile` targets**: added `help`, `detect`, `menu`, `install-auto`, `install-system`, `install-user`, `uninstall-purge`, `build` (auto-builds `.deb`/`.pkg.tar.zst`/`.rpm` for available tools), `rpm`, `monitor`, and `status`.
+
+### Added
+- `scripts/detect.sh` (human-readable and `--env` shell-safe output) detecting distro family, package manager, init system, NVIDIA GPU, existing installs, and recommended mode.
+- `scripts/menu.sh` interactive setup & control hub (respects `DRY_RUN=1`).
+- `--auto` and `--openrc` modes in `scripts/install.sh`.
+
 ## [0.4.0] - 2026-12-21
 
 ### Added

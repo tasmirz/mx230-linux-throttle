@@ -1,11 +1,68 @@
 # mx230-linux-throttle
 
-[![Version](https://img.shields.io/badge/version-0.4.0-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.5.0-blue.svg)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Python >= 3.9](https://img.shields.io/badge/python-%3E%3D3.9-brightgreen.svg)](pyproject.toml)
 [![Zero pip deps](https://img.shields.io/badge/dependencies-zero%20pip%20deps-orange.svg)](#requirements--dependencies)
 
 Pure Python 3 standard-library thermal throttling daemon, cross-distro packages (`PKGBUILD`, `.deb`, `.rpm`, OpenRC, NixOS), installer scripts, and flicker-free `curses` TUI monitor tuned for **NVIDIA GeForce MX230** on Linux.
+
+## Quick Start (`make`)
+
+Running `make` opens an interactive setup & control hub that auto-detects your distro, package manager, init system, NVIDIA GPU, and current installation status:
+
+```bash
+git clone https://github.com/tasmirz/mx230-linux-throttle.git
+cd mx230-linux-throttle
+make
+```
+
+Direct `make` targets (also work non-interactively):
+
+```bash
+make detect            # Show detected distro, pkg manager, init system, GPU
+make install-auto      # Auto-detect init/privilege mode and install
+make install-system    # System/multi-user install (root; clock clamping)
+make install-user      # User/single-user install (no root; UID-scoped fallback)
+make build             # Auto-build native packages (.deb / .pkg.tar.zst / .rpm)
+make doctor            # Run backend & nvidia-smi diagnostics
+make monitor           # Launch live curses TUI monitor
+make status            # Show service status, logs, and telemetry snapshot
+make uninstall         # Universal uninstall (auto-detects packaged & manual)
+make uninstall-purge   # Remove everything including configs, logs, and state
+make test              # Run unit tests and shell syntax checks
+```
+
+## Repository Structure
+
+```text
+mx230-linux-throttle/
+├── Makefile                  # Interactive hub (default) & unified build/install targets
+├── VERSION                   # Single source of truth (SemVer)
+├── pyproject.toml            # Python packaging metadata (zero third-party deps)
+├── flake.nix                 # Nix package & NixOS module
+├── config/
+│   └── gpu-throttle.conf     # Default thermal curve & profile configuration
+├── src/
+│   ├── gpu_throttle_daemon.py  # Standalone thermal throttling daemon
+│   └── gpu_monitor.py          # Standalone curses TUI & diagnostic monitor
+├── scripts/
+│   ├── detect.sh             # Distro, package manager, init, GPU & install detector
+│   ├── menu.sh               # Interactive terminal hub launched by `make`
+│   ├── install.sh            # Installer (--auto, --system, --user, --openrc)
+│   ├── uninstall.sh          # Universal uninstaller (packaged & manual)
+│   ├── doctor.sh             # Backend & nvidia-smi diagnostic wrapper
+│   ├── status.sh             # Service status, logs, and snapshot
+│   ├── check_deps.sh         # Runtime dependency checker
+│   └── release.sh            # Version bump, test, tag, and push helper
+├── packaging/
+│   ├── arch/                 # Arch PKGBUILD, .SRCINFO, .install hook
+│   ├── deb/                  # Debian/Ubuntu .deb builder
+│   ├── rpm/                  # Fedora/RHEL/openSUSE .spec
+│   ├── systemd/              # System & user systemd unit files
+│   └── openrc/               # OpenRC init script
+└── tests/                    # Pure stdlib unit test suite
+```
 
 ## Requirements & Dependencies
 
@@ -49,7 +106,7 @@ sudo systemctl enable --now gpu-throttle.service
 ### Debian / Ubuntu / Pop!_OS / Linux Mint (`.deb`)
 ```bash
 # Install release .deb directly:
-sudo apt install ./mx230-linux-throttle_0.4.0_all.deb
+sudo apt install ./mx230-linux-throttle_0.5.0_all.deb
 sudo systemctl enable --now gpu-throttle.service
 
 # Or build locally:
@@ -58,13 +115,15 @@ make deb
 
 ### Fedora / RHEL / Rocky / Alma / openSUSE (`.spec`)
 ```bash
-rpmbuild -ta mx230-linux-throttle-0.4.0.tar.gz   # or build with packaging/rpm/mx230-linux-throttle.spec
+rpmbuild -ta mx230-linux-throttle-0.5.0.tar.gz   # or build with packaging/rpm/mx230-linux-throttle.spec
 sudo dnf install ~/rpmbuild/RPMS/noarch/mx230-linux-throttle-*.rpm
 sudo systemctl enable --now gpu-throttle.service
 ```
 
 ### OpenRC (Gentoo / Alpine / Artix / Devuan)
 ```bash
+sudo ./scripts/install.sh --openrc
+# Or manually:
 sudo make install
 sudo install -m 0755 packaging/openrc/gpu-throttle /etc/init.d/gpu-throttle
 sudo rc-update add gpu-throttle default
@@ -145,8 +204,8 @@ Add custom `[profile:my_profile]` sections in `/etc/gpu-throttle/gpu-throttle.co
 Follows [Semantic Versioning](https://semver.org/) across `VERSION`, `pyproject.toml`, `src/*.py`, `packaging/arch/PKGBUILD`, `.SRCINFO`, `packaging/rpm/mx230-linux-throttle.spec`, `flake.nix`, and `CHANGELOG.md`.
 
 ```bash
-./scripts/release.sh 0.3.0 --dry-run
-./scripts/release.sh 0.3.0
+./scripts/release.sh 0.5.0 --dry-run
+./scripts/release.sh 0.5.0
 ```
 
 ## Running Tests
