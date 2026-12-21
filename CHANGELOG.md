@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-21
+
+### Added
+- **Cross-distro packaging suite**:
+  - Standard `Makefile` (`install`, `uninstall`, `test`, `check`, `deb`, `arch`, `clean`) with `PREFIX`, `BINDIR`, `SYSCONFDIR`, `UNITDIR`, and `DESTDIR` support.
+  - **Arch Linux / AUR**: `packaging/arch/PKGBUILD`, `packaging/arch/.SRCINFO`, and `packaging/arch/mx230-linux-throttle.install`.
+  - **Debian / Ubuntu / Pop!_OS / Mint**: `packaging/deb/build_deb.sh` building `mx230-linux-throttle_<ver>_all.deb` with `DEBIAN/{control,conffiles,postinst,prerm}`.
+  - **Fedora / RHEL / Rocky / Alma / openSUSE**: `packaging/rpm/mx230-linux-throttle.spec`.
+  - **OpenRC** (Gentoo, Alpine, Artix, Devuan): `packaging/openrc/gpu-throttle`.
+  - **Nix / NixOS**: `flake.nix` with `packages.<sys>.default` and `nixosModules.default`.
+  - **GitHub Actions CI**: `.github/workflows/ci.yml` running tests and building `.deb` artifacts on every push/PR/tag.
+- Updated `scripts/release.sh` to keep `VERSION`, `pyproject.toml`, `src/*.py`, `PKGBUILD`, `.SRCINFO`, `.spec`, and `flake.nix` in sync.
+
+### Changed
+- Made `systemd/gpu-throttle.service` portable across `/usr/bin` and `/usr/local/bin` via `ConditionPathExists=|...` and `/usr/bin/env nvidia-smi`.
+
 ## [0.1.0] - 2026-12-21
 
 ### Added

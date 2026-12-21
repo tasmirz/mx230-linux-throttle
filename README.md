@@ -1,11 +1,11 @@
 # mx230-linux-throttle
 
-[![Version](https://img.shields.io/badge/version-0.1.0-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.2.0-blue.svg)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Python >= 3.9](https://img.shields.io/badge/python-%3E%3D3.9-brightgreen.svg)](pyproject.toml)
 [![Zero pip deps](https://img.shields.io/badge/dependencies-zero%20pip%20deps-orange.svg)](#requirements--dependencies)
 
-Pure Python 3 standard-library thermal throttling daemon, systemd services, installer scripts, and flicker-free `curses` TUI monitor tuned specifically for **NVIDIA GeForce MX230** on Linux.
+Pure Python 3 standard-library thermal throttling daemon, cross-distro packages (`PKGBUILD`, `.deb`, `.rpm`, OpenRC, NixOS), installer scripts, and flicker-free `curses` TUI monitor tuned for **NVIDIA GeForce MX230** on Linux.
 
 ## Requirements & Dependencies
 
@@ -15,19 +15,12 @@ Pure Python 3 standard-library thermal throttling daemon, systemd services, inst
 | :--- | :--- | :--- |
 | `python3` | `>= 3.9` (with `curses`) | Daemon & TUI monitor runtime |
 | `nvidia-smi` | Proprietary NVIDIA driver | Telemetry, clock locking (`-lgc`/`-lmc`), compute PID lookup |
-| `systemd` | Optional (recommended) | Automatic startup & `ExecStopPost` clock reset |
+| `systemd` / `openrc` | Optional (recommended) | Automatic startup & clock reset on stop |
 
 Check dependencies anytime:
 ```bash
 ./scripts/check_deps.sh
 ```
-
-## Why Clock Clamping + Duty Cycling?
-
-On the MX230 (`Driver 580.196.07`, VBIOS target `93°C`, slowdown `96°C`, shutdown `101°C`):
-- Power limit control (`nvidia-smi -pl`) is **unsupported** (`5001.00 W` sentinel, `Power Draw: N/A`).
-- Graphics clock locking (`nvidia-smi -lgc 0,<cap>`) works across **139–1911 MHz**.
-- Memory clock locking (`nvidia-smi -lmc <cap>,<cap>`) supports **405, 810, 2505, 3004 MHz**.
 
 ## Thermal Curve (`config/gpu-throttle.conf`)
 
@@ -40,40 +33,73 @@ On the MX230 (`Driver 580.196.07`, VBIOS target `93°C`, slowdown `96°C`, shutd
 
 Display servers and compositors (`Xorg`, `Xwayland`, `gnome-shell`, `kwin_*`, `plasmashell`, `sway`, `hyprland`, `mutter`, `sddm`, `gdm`) are **never** paused.
 
-If run without root (or if `nvidia-smi -lgc` fails), the daemon automatically falls back to progressive `SIGSTOP`/`SIGCONT` duty-cycling (`20%` pause at `80°C` ramping to `65%` pause at `90°C`).
+On systems without root/clock-locking access, the daemon automatically falls back to progressive `SIGSTOP`/`SIGCONT` duty-cycling (`20%` pause at `80°C` ramping to `65%` pause at `90°C`).
 
-## Installation
+## Installation (All Linux Systems)
 
+### Arch Linux / Manjaro / EndeavourOS (`PKGBUILD`)
 ```bash
 git clone https://github.com/tasmirz/mx230-linux-throttle.git
-cd mx230-linux-throttle
+cd mx230-linux-throttle/packaging/arch
+makepkg -si
+sudo systemctl enable --now gpu-throttle.service
+```
+*(Or download `mx230-linux-throttle-*.pkg.tar.zst` from [Releases](https://github.com/tasmirz/mx230-linux-throttle/releases) and run `sudo pacman -U ./mx230-linux-throttle-*.pkg.tar.zst`.)*
+
+### Debian / Ubuntu / Pop!_OS / Linux Mint (`.deb`)
+```bash
+# Install release .deb directly:
+sudo apt install ./mx230-linux-throttle_0.2.0_all.deb
+sudo systemctl enable --now gpu-throttle.service
+
+# Or build locally:
+make deb
 ```
 
-### System mode (Recommended — enables hardware clock clamping)
+### Fedora / RHEL / Rocky / Alma / openSUSE (`.spec`)
 ```bash
+rpmbuild -ta mx230-linux-throttle-0.2.0.tar.gz   # or build with packaging/rpm/mx230-linux-throttle.spec
+sudo dnf install ~/rpmbuild/RPMS/noarch/mx230-linux-throttle-*.rpm
+sudo systemctl enable --now gpu-throttle.service
+```
+
+### OpenRC (Gentoo / Alpine / Artix / Devuan)
+```bash
+sudo make install
+sudo install -m 0755 packaging/openrc/gpu-throttle /etc/init.d/gpu-throttle
+sudo rc-update add gpu-throttle default
+sudo rc-service gpu-throttle start
+```
+
+### Nix / NixOS (`flake.nix`)
+```nix
+# In your flake.nix inputs:
+mx230-throttle.url = "github:tasmirz/mx230-linux-throttle";
+
+# In your NixOS configuration modules:
+mx230-throttle.nixosModules.default
+{ services.mx230Throttle.enable = true; }
+```
+
+### Generic Linux (Installer Script / `make` / `pip`)
+```bash
+# Systemd (root, hardware clock clamping)
 sudo ./scripts/install.sh --system
-```
 
-### User mode (No root — progressive process duty-cycling fallback)
-```bash
+# Systemd user service (no root, SIGSTOP/SIGCONT fallback)
 ./scripts/install.sh --user
-```
 
-### Optional: install as Python package (`pyproject.toml`)
-```bash
+# Standard Makefile (supports PREFIX, DESTDIR, SYSCONFDIR, UNITDIR)
+sudo make install
+
+# Python package
 pip install .
-```
-
-### Preview install without making changes
-```bash
-./scripts/install.sh --system --dry-run
-./scripts/install.sh --user --dry-run
 ```
 
 ## Monitoring & Status
 
 ```bash
-# Live full-screen curses TUI (no scrollback spam)
+# Live full-screen curses TUI (zero scrollback spam)
 gpu-throttle-monitor
 
 # Plain ANSI snapshot, JSON, or version
@@ -83,9 +109,6 @@ gpu-throttle-monitor --version
 
 # Service status + recent logs + live snapshot
 ./scripts/status.sh
-
-# Dry-run test of the daemon directly
-python3 src/gpu_throttle_daemon.py --config config/gpu-throttle.conf --dry-run --once
 ```
 
 ### TUI Hotkeys
@@ -104,16 +127,15 @@ sudo ./scripts/uninstall.sh --system --purge # remove everything
 
 ## Versioning & Releases
 
-This repository follows [Semantic Versioning](https://semver.org/) (`VERSION`, `pyproject.toml`, `__version__` in `src/*.py`, and `CHANGELOG.md`).
+Follows [Semantic Versioning](https://semver.org/) across `VERSION`, `pyproject.toml`, `src/*.py`, `packaging/arch/PKGBUILD`, `.SRCINFO`, `packaging/rpm/mx230-linux-throttle.spec`, `flake.nix`, and `CHANGELOG.md`.
 
 ```bash
-# Preview or cut a new annotated release tag (updates version files, runs tests, commits, tags, pushes)
-./scripts/release.sh 0.2.0 --dry-run
-./scripts/release.sh 0.2.0
+./scripts/release.sh 0.3.0 --dry-run
+./scripts/release.sh 0.3.0
 ```
 
 ## Running Tests
 
 ```bash
-python3 -m unittest discover -s tests -v
+make test
 ```

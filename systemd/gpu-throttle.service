@@ -1,14 +1,15 @@
 [Unit]
 Description=NVIDIA GeForce MX230 Thermal Throttling Daemon
 After=multi-user.target nvidia-persistenced.service
-ConditionPathExists=/usr/bin/nvidia-smi
+ConditionPathExists=|/usr/bin/nvidia-smi
+ConditionPathExists=|/usr/local/bin/nvidia-smi
 
 [Service]
 Type=simple
 User=root
 ExecStart=/usr/bin/python3 /usr/local/bin/gpu-throttle-daemon --config /etc/gpu-throttle/gpu-throttle.conf
-ExecStopPost=-/usr/bin/nvidia-smi -i 0 -rgc
-ExecStopPost=-/usr/bin/nvidia-smi -i 0 -rmc
+ExecStopPost=-/usr/bin/env nvidia-smi -i 0 -rgc
+ExecStopPost=-/usr/bin/env nvidia-smi -i 0 -rmc
 Restart=on-failure
 RestartSec=5
 RuntimeDirectory=gpu-throttle

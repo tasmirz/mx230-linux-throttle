@@ -4,3 +4,10 @@ __pycache__/
 *.tmp
 *.log
 .DS_Store
+dist/
+build/
+*.pkg.tar.*
+*.deb
+packaging/arch/pkg/
+packaging/arch/src/
+packaging/arch/*.tar.gz

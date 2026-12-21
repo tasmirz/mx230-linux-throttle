@@ -1,0 +1,28 @@
+# Maintainer: tasmirz <https://github.com/tasmirz>
+pkgname=mx230-linux-throttle
+pkgver=0.2.0
+pkgrel=1
+pkgdesc="Thermal throttling daemon, systemd services, and curses TUI monitor for NVIDIA GeForce MX230 on Linux"
+arch=('any')
+url="https://github.com/tasmirz/mx230-linux-throttle"
+license=('MIT')
+depends=('python>=3.9')
+optdepends=(
+    'nvidia-utils: NVIDIA driver and nvidia-smi for telemetry and clock clamping'
+    'systemd: automatic background throttling service'
+)
+backup=('etc/gpu-throttle/gpu-throttle.conf')
+install="${pkgname}.install"
+source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+# Run `updpkgsums` after publishing each GitHub release tag to pin the tarball checksum for AUR.
+sha256sums=('SKIP')
+
+check() {
+    cd "${srcdir}/${pkgname}-${pkgver}"
+    python3 -m unittest discover -s tests -v
+}
+
+package() {
+    cd "${srcdir}/${pkgname}-${pkgver}"
+    make DESTDIR="${pkgdir}" PREFIX=/usr UNITDIR=/usr/lib/systemd/system install
+}

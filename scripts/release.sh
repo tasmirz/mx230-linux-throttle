@@ -31,8 +31,9 @@ fi
 echo "Preparing release ${TAG} (dry_run=${DRY_RUN})..."
 
 if [[ "${DRY_RUN}" -eq 1 ]]; then
-  echo "[DRY-RUN] Update VERSION, pyproject.toml, src/gpu_monitor.py, src/gpu_throttle_daemon.py -> ${NEW_VER}"
-  echo "[DRY-RUN] Run unit tests & bash syntax checks"
+  echo "[DRY-RUN] Update VERSION, pyproject.toml, src/*.py, packaging/arch/PKGBUILD, packaging/rpm/*.spec, flake.nix -> ${NEW_VER}"
+  echo "[DRY-RUN] Regenerate packaging/arch/.SRCINFO (if makepkg is installed)"
+  echo "[DRY-RUN] Run make test"
   echo "[DRY-RUN] git commit -m 'Release ${TAG}' && git tag -a ${TAG} -m 'Release ${TAG}' && git push origin main --follow-tags"
   exit 0
 fi
@@ -40,11 +41,19 @@ fi
 printf '%s\n' "${NEW_VER}" > VERSION
 sed -i -E "s/^version = \"[0-9]+\.[0-9]+\.[0-9]+\"/version = \"${NEW_VER}\"/" pyproject.toml
 sed -i -E "s/^__version__ = \"[0-9]+\.[0-9]+\.[0-9]+\"/__version__ = \"${NEW_VER}\"/" src/gpu_monitor.py src/gpu_throttle_daemon.py
+sed -i -E "s/^pkgver=[0-9]+\.[0-9]+\.[0-9]+/pkgver=${NEW_VER}/" packaging/arch/PKGBUILD
+sed -i -E "s/^Version:[[:space:]]+[0-9]+\.[0-9]+\.[0-9]+/Version:        ${NEW_VER}/" packaging/rpm/mx230-linux-throttle.spec
+sed -i -E "s/version = \"[0-9]+\.[0-9]+\.[0-9]+\";/version = \"${NEW_VER}\";/" flake.nix
 
-python3 -m unittest discover -s tests -v
-bash -n scripts/*.sh
+if command -v makepkg >/dev/null 2>&1; then
+  (cd packaging/arch && makepkg --printsrcinfo > .SRCINFO)
+fi
 
-git add VERSION pyproject.toml src/gpu_monitor.py src/gpu_throttle_daemon.py CHANGELOG.md
+make test
+
+git add VERSION pyproject.toml src/gpu_monitor.py src/gpu_throttle_daemon.py \
+        packaging/arch/PKGBUILD packaging/arch/.SRCINFO \
+        packaging/rpm/mx230-linux-throttle.spec flake.nix CHANGELOG.md
 git commit -m "Release ${TAG}"
 git tag -a "${TAG}" -m "Release ${TAG}"
 git push origin main --follow-tags

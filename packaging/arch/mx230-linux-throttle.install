@@ -1,0 +1,21 @@
+post_install() {
+    echo "==> mx230-linux-throttle installed."
+    echo "==> Enable and start the daemon:  sudo systemctl enable --now gpu-throttle.service"
+    echo "==> Launch live TUI monitor:      gpu-throttle-monitor"
+    echo "==> Config file:                  /etc/gpu-throttle/gpu-throttle.conf"
+}
+
+post_upgrade() {
+    echo "==> mx230-linux-throttle upgraded."
+    echo "==> Restart if running:  sudo systemctl restart gpu-throttle.service"
+}
+
+pre_remove() {
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl disable --now gpu-throttle.service 2>/dev/null || true
+    fi
+    if command -v nvidia-smi >/dev/null 2>&1; then
+        nvidia-smi -i 0 -rgc 2>/dev/null || true
+        nvidia-smi -i 0 -rmc 2>/dev/null || true
+    fi
+}

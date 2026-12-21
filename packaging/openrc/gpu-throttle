@@ -1,0 +1,27 @@
+#!/sbin/openrc-run
+# OpenRC service for Gentoo, Alpine, Artix, and Devuan systems
+
+name="gpu-throttle"
+description="NVIDIA GeForce MX230 Thermal Throttling Daemon"
+command="/usr/bin/python3"
+command_args="/usr/local/bin/gpu-throttle-daemon --config /etc/gpu-throttle/gpu-throttle.conf"
+command_background="yes"
+pidfile="/run/${RC_SVCNAME}.pid"
+output_log="/var/log/gpu-throttle/daemon.log"
+error_log="/var/log/gpu-throttle/daemon.log"
+
+depend() {
+    need localmount
+    after nvidia-persistenced
+}
+
+start_pre() {
+    checkpath --directory --mode 0755 /run/gpu-throttle /var/log/gpu-throttle
+}
+
+stop_post() {
+    if command -v nvidia-smi >/dev/null 2>&1; then
+        nvidia-smi -i 0 -rgc >/dev/null 2>&1 || true
+        nvidia-smi -i 0 -rmc >/dev/null 2>&1 || true
+    fi
+}
