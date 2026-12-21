@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mx230-linux-throttle"
+version = "0.1.0"
+description = "Thermal throttling daemon, systemd services, and curses TUI monitor for NVIDIA GeForce MX230 on Linux"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.9"
+dependencies = []
+keywords = ["nvidia", "mx230", "linux", "gpu-throttling", "thermal", "systemd", "curses", "tui"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console :: Curses",
+    "Intended Audience :: End Users/Desktop",
+    "Intended Audience :: System Administrators",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: System :: Hardware",
+    "Topic :: System :: Monitoring",
+]
+
+[project.urls]
+Homepage = "https://github.com/tasmirz/mx230-linux-throttle"
+Repository = "https://github.com/tasmirz/mx230-linux-throttle"
+Issues = "https://github.com/tasmirz/mx230-linux-throttle/issues"
+
+[project.scripts]
+gpu-throttle-daemon = "gpu_throttle_daemon:main"
+gpu-throttle-monitor = "gpu_monitor:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+py-modules = ["gpu_throttle_daemon", "gpu_monitor"]

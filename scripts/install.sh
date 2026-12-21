@@ -44,6 +44,10 @@ run() {
   fi
 }
 
+if [[ "${DRY_RUN}" -eq 0 ]]; then
+  "${SCRIPT_DIR}/check_deps.sh"
+fi
+
 if [[ "${MODE}" == "system" ]]; then
   if [[ "${DRY_RUN}" -eq 0 && "${EUID}" -ne 0 ]]; then
     echo "Error: --system installation requires root (run with sudo)." >&2

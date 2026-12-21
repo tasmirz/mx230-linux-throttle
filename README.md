@@ -1,6 +1,26 @@
-# gpu-throttle (NVIDIA GeForce MX230)
+# mx230-linux-throttle
 
-Pure Python 3 standard-library thermal throttling daemon, systemd services, installer scripts, and live terminal monitor tuned specifically for **NVIDIA GeForce MX230** on Linux.
+[![Version](https://img.shields.io/badge/version-0.1.0-blue.svg)](CHANGELOG.md)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![Python >= 3.9](https://img.shields.io/badge/python-%3E%3D3.9-brightgreen.svg)](pyproject.toml)
+[![Zero pip deps](https://img.shields.io/badge/dependencies-zero%20pip%20deps-orange.svg)](#requirements--dependencies)
+
+Pure Python 3 standard-library thermal throttling daemon, systemd services, installer scripts, and flicker-free `curses` TUI monitor tuned specifically for **NVIDIA GeForce MX230** on Linux.
+
+## Requirements & Dependencies
+
+**Zero third-party Python packages** — everything uses the Python standard library.
+
+| Dependency | Requirement | Purpose |
+| :--- | :--- | :--- |
+| `python3` | `>= 3.9` (with `curses`) | Daemon & TUI monitor runtime |
+| `nvidia-smi` | Proprietary NVIDIA driver | Telemetry, clock locking (`-lgc`/`-lmc`), compute PID lookup |
+| `systemd` | Optional (recommended) | Automatic startup & `ExecStopPost` clock reset |
+
+Check dependencies anytime:
+```bash
+./scripts/check_deps.sh
+```
 
 ## Why Clock Clamping + Duty Cycling?
 
@@ -39,6 +59,11 @@ sudo ./scripts/install.sh --system
 ./scripts/install.sh --user
 ```
 
+### Optional: install as Python package (`pyproject.toml`)
+```bash
+pip install .
+```
+
 ### Preview install without making changes
 ```bash
 ./scripts/install.sh --system --dry-run
@@ -48,12 +73,13 @@ sudo ./scripts/install.sh --system
 ## Monitoring & Status
 
 ```bash
-# Live full-screen curses TUI (keys: q/Esc quit, p/Space pause, +/- speed, r refresh)
+# Live full-screen curses TUI (no scrollback spam)
 gpu-throttle-monitor
 
-# Plain ANSI snapshot or JSON
+# Plain ANSI snapshot, JSON, or version
 gpu-throttle-monitor --once
 gpu-throttle-monitor --once --json
+gpu-throttle-monitor --version
 
 # Service status + recent logs + live snapshot
 ./scripts/status.sh
@@ -62,12 +88,28 @@ gpu-throttle-monitor --once --json
 python3 src/gpu_throttle_daemon.py --config config/gpu-throttle.conf --dry-run --once
 ```
 
+### TUI Hotkeys
+- `q` / `Esc`: Quit
+- `p` / `Space`: Pause / resume polling
+- `+` / `-`: Adjust refresh interval (`0.5s – 5.0s`)
+- `r`: Force immediate refresh
+
 ## Uninstall
 
 ```bash
 sudo ./scripts/uninstall.sh --system         # keep config & logs
 sudo ./scripts/uninstall.sh --system --purge # remove everything
 ./scripts/uninstall.sh --user --purge        # user mode
+```
+
+## Versioning & Releases
+
+This repository follows [Semantic Versioning](https://semver.org/) (`VERSION`, `pyproject.toml`, `__version__` in `src/*.py`, and `CHANGELOG.md`).
+
+```bash
+# Preview or cut a new annotated release tag (updates version files, runs tests, commits, tags, pushes)
+./scripts/release.sh 0.2.0 --dry-run
+./scripts/release.sh 0.2.0
 ```
 
 ## Running Tests

@@ -17,6 +17,8 @@ import sys
 import time
 from typing import Deque, Dict, List, Optional, Tuple
 
+__version__ = "0.1.0"
+
 
 @dataclasses.dataclass
 class ComputeApp:
@@ -252,7 +254,7 @@ def render_plain(
     def c(code: str, text: str) -> str:
         return f"{code}{text}{RESET}" if use_color else text
 
-    lines = [c(BOLD + CYAN, f"=== GPU-Throttle Monitor — {tel.gpu_name} ===")]
+    lines = [c(BOLD + CYAN, f"=== GPU-Throttle Monitor v{__version__} — {tel.gpu_name} ===")]
     cpu_str = f"{tel.cpu_temp_c} C" if tel.cpu_temp_c is not None else "N/A"
     tcol = temp_color_ansi(tel.temp_c)
     bar = gauge_bar_ansi(tel.temp_c) if use_color else f"[{'#' * max(0, min(30, (tel.temp_c - 35) // 2))}]"
@@ -321,6 +323,16 @@ def _safe_add(win: curses.window, y: int, x: int, text: str, attr: int = 0) -> N
         pass
 
 
+def _safe_add_clipped(win: curses.window, y: int, x: int, right_limit: int, text: str, attr: int = 0) -> None:
+    """Write text strictly before right_limit (exclusive column), truncating cleanly with ellipsis."""
+    avail = right_limit - x
+    if avail <= 0:
+        return
+    if len(text) > avail:
+        text = text[: avail - 1] + "…" if avail > 1 else text[:1]
+    _safe_add(win, y, x, text, attr)
+
+
 def _draw_box(win: curses.window, top: int, left: int, height: int, width: int, title: str, border_attr: int) -> None:
     max_y, max_x = win.getmaxyx()
     if height < 3 or width < 6 or top >= max_y or left >= max_x:
@@ -339,7 +351,6 @@ def _draw_box(win: curses.window, top: int, left: int, height: int, width: int, 
     for row in range(top + 1, bottom):
         _safe_add(win, row, left, "│", border_attr)
         _safe_add(win, row, right, "│", border_attr)
-    # Bottom-right cell can raise curses.error when scrolling is disabled; _safe_add ignores it
     _safe_add(win, bottom, left, "└" + inner + "┘", border_attr)
 
 
@@ -414,8 +425,6 @@ def _draw_tui(
     hdr_attr = curses.color_pair(CP_HEADER) | curses.A_BOLD
     _safe_add(stdscr, 0, 0, " " * max_x, hdr_attr)
     gpu_label = tel.gpu_name if tel else "NVIDIA GPU"
-    _safe_add(stdscr, 0, 1, f"GPU-THROTTLE TUI  •  {gpu_label}", hdr_attr)
-
     if state and active:
         mode = str(state.get("mode", "UNKNOWN"))
         if mode == "NORMAL":
@@ -433,31 +442,44 @@ def _draw_tui(
 
     badge = f" {mode} "
     right_info = f"{tel.timestamp}  " if tel else ""
-    if max_x > len(badge) + len(right_info) + 25:
+    if max_x > len(badge) + len(right_info) + 46:
+        title = f"GPU-THROTTLE TUI v{__version__}  •  {gpu_label}"
+        _safe_add_clipped(stdscr, 0, 1, max_x - len(right_info) - len(badge) - 2, title, hdr_attr)
         _safe_add(stdscr, 0, max_x - len(right_info) - len(badge) - 1, badge, b_attr)
         _safe_add(stdscr, 0, max_x - len(right_info), right_info, hdr_attr)
     else:
+        title = f"GPU-THROTTLE v{__version__} • {gpu_label}"
+        _safe_add_clipped(stdscr, 0, 1, max_x - len(badge) - 2, title, hdr_attr)
         _safe_add(stdscr, 0, max_x - len(badge) - 1, badge, b_attr)
 
     if err and not tel:
-        _safe_add(stdscr, 2, 2, f"Telemetry error: {err}", curses.color_pair(CP_RED) | curses.A_BOLD)
-        _safe_add(stdscr, max_y - 1, 1, "[q] Quit  [r] Retry", dim_attr)
+        _safe_add_clipped(stdscr, 2, 2, max_x - 2, f"Telemetry error: {err}", curses.color_pair(CP_RED) | curses.A_BOLD)
+        _safe_add_clipped(stdscr, max_y - 1, 1, max_x - 1, "[q] Quit  [r] Retry", dim_attr)
         stdscr.refresh()
         return
 
     assert tel is not None
+    panel_left = 1
     panel_w = max_x - 2
-    bar_w = max(10, panel_w - 38)
+    inner_left = panel_left + 2
+    # Box right border sits at panel_left + panel_w - 1; keep 1 space padding inside it.
+    inner_right = panel_left + panel_w - 2
 
-    # 1. Thermal panel (rows 2..9 or taller if room for multi-line chart)
+    # Aligned bar geometry shared by Thermal and Clock panels so columns line up cleanly.
+    bar_x = 24
+    right_col_w = 18
+    right_col_x = inner_right - right_col_w
+    bar_w = max(6, right_col_x - bar_x - 2)
+
+    # 1. Thermal panel
     therm_h = 8 if max_y < 28 else 9
-    _draw_box(stdscr, 2, 1, therm_h, panel_w, "Thermals & History", border_attr)
+    _draw_box(stdscr, 2, panel_left, therm_h, panel_w, "Thermals & History", border_attr)
 
     gp_pair = curses.color_pair(temp_pair(tel.temp_c, start_t, hard_t))
-    _safe_add(stdscr, 3, 3, "GPU Temp", curses.A_BOLD)
+    _safe_add(stdscr, 3, inner_left, "GPU Temp", curses.A_BOLD)
     _safe_add(stdscr, 3, 13, f"{tel.temp_c:3d} °C", curses.A_BOLD | gp_pair)
-    _draw_bar(stdscr, 3, 21, bar_w, (tel.temp_c - 35.0) / 65.0, gp_pair, dim_attr)
-    _safe_add(stdscr, 3, 22 + bar_w, f"P-State: {tel.pstate}", curses.A_BOLD)
+    _draw_bar(stdscr, 3, bar_x, bar_w, (tel.temp_c - 35.0) / 65.0, gp_pair, dim_attr)
+    _safe_add_clipped(stdscr, 3, right_col_x, inner_right, f"P-State: {tel.pstate}", curses.A_BOLD)
 
     cpu_str = f"{tel.cpu_temp_c:3d} °C" if tel.cpu_temp_c is not None else "  N/A "
     cpu_pair = (
@@ -465,62 +487,65 @@ def _draw_tui(
         if tel.cpu_temp_c is not None
         else dim_attr
     )
-    _safe_add(stdscr, 4, 3, "CPU Pkg ", curses.A_BOLD)
+    _safe_add(stdscr, 4, inner_left, "CPU Pkg ", curses.A_BOLD)
     _safe_add(stdscr, 4, 13, cpu_str, curses.A_BOLD | cpu_pair)
     if tel.cpu_temp_c is not None:
-        _draw_bar(stdscr, 4, 21, bar_w, (tel.cpu_temp_c - 35.0) / 65.0, cpu_pair, dim_attr)
-    _safe_add(
+        _draw_bar(stdscr, 4, bar_x, bar_w, (tel.cpu_temp_c - 35.0) / 65.0, cpu_pair, dim_attr)
+    _safe_add_clipped(
         stdscr,
         4,
-        22 + bar_w,
-        f"Lim: {release_t:.0f}/{start_t:.0f}/{hard_t:.0f}/{crit_t:.0f}C",
+        right_col_x,
+        inner_right,
+        f"Lim:{release_t:.0f}/{start_t:.0f}/{hard_t:.0f}/{crit_t:.0f}",
         dim_attr,
     )
 
-    # Sparkline history
     if history:
         lo_h, hi_h, avg_h = min(history), max(history), sum(history) / len(history)
-        _safe_add(stdscr, 6, 3, "History ", curses.A_BOLD)
-        _safe_add(
+        _safe_add(stdscr, 6, inner_left, "History ", curses.A_BOLD)
+        _safe_add_clipped(
             stdscr,
             6,
             13,
+            inner_right,
             f"min {lo_h:2d}  avg {avg_h:4.1f}  max {hi_h:2d} °C  ({len(history)} samples)",
             dim_attr,
         )
-        spark_w = max(10, panel_w - 6)
+        spark_w = max(8, inner_right - inner_left)
         recent = list(history)[-spark_w:]
-        sx = 3
+        sx = inner_left
         for v in recent:
             frac = min(1.0, max(0.0, (v - 40.0) / 60.0))
             idx = min(len(SPARK_CHARS) - 1, int(round(frac * (len(SPARK_CHARS) - 1))))
             _safe_add(stdscr, 7, sx, SPARK_CHARS[idx], curses.color_pair(temp_pair(v, start_t, hard_t)))
             sx += 1
         if therm_h >= 9:
-            _safe_add(
+            _safe_add_clipped(
                 stdscr,
                 8,
-                3,
-                f"Scale: 40°C (▁) ── 80°C start ── 90°C hard ── 100°C (█)",
+                inner_left,
+                inner_right,
+                "Scale: 40°C (▁) ── 80°C start ── 90°C hard ── 100°C (█)",
                 dim_attr,
             )
 
     # 2. Clocks & Throttling panel
     clk_top = 2 + therm_h
     clk_h = 6
-    _draw_box(stdscr, clk_top, 1, clk_h, panel_w, "Clocks & Throttle Control", border_attr)
+    _draw_box(stdscr, clk_top, panel_left, clk_h, panel_w, "Clocks & Throttle Control", border_attr)
 
     gr_cur = tel.gr_clock_mhz or 0
     gr_max = tel.gr_max_clock_mhz or 1911
     gr_cap = (state or {}).get("active_gr_cap_mhz") if (state and active) else None
     gr_attr = curses.color_pair(CP_YELLOW if gr_cap else CP_CYAN)
-    _safe_add(stdscr, clk_top + 1, 3, "Graphics", curses.A_BOLD)
+    _safe_add(stdscr, clk_top + 1, inner_left, "Graphics", curses.A_BOLD)
     _safe_add(stdscr, clk_top + 1, 13, f"{gr_cur:4d}/{gr_max:<4d}", gr_attr | curses.A_BOLD)
-    _draw_bar(stdscr, clk_top + 1, 24, max(10, bar_w - 3), gr_cur / max(1, gr_max), gr_attr, dim_attr)
-    _safe_add(
+    _draw_bar(stdscr, clk_top + 1, bar_x, bar_w, gr_cur / max(1, gr_max), gr_attr, dim_attr)
+    _safe_add_clipped(
         stdscr,
         clk_top + 1,
-        22 + bar_w,
+        right_col_x,
+        inner_right,
         f"Cap: {str(gr_cap) + ' MHz' if gr_cap else 'none'}",
         curses.color_pair(CP_YELLOW) if gr_cap else dim_attr,
     )
@@ -529,19 +554,20 @@ def _draw_tui(
     mem_max = tel.mem_max_clock_mhz or 3004
     mem_cap = (state or {}).get("active_mem_cap_mhz") if (state and active) else None
     mem_attr = curses.color_pair(CP_YELLOW if mem_cap else CP_CYAN)
-    _safe_add(stdscr, clk_top + 2, 3, "Memory  ", curses.A_BOLD)
+    _safe_add(stdscr, clk_top + 2, inner_left, "Memory  ", curses.A_BOLD)
     _safe_add(stdscr, clk_top + 2, 13, f"{mem_cur:4d}/{mem_max:<4d}", mem_attr | curses.A_BOLD)
-    _draw_bar(stdscr, clk_top + 2, 24, max(10, bar_w - 3), mem_cur / max(1, mem_max), mem_attr, dim_attr)
-    _safe_add(
+    _draw_bar(stdscr, clk_top + 2, bar_x, bar_w, mem_cur / max(1, mem_max), mem_attr, dim_attr)
+    _safe_add_clipped(
         stdscr,
         clk_top + 2,
-        22 + bar_w,
+        right_col_x,
+        inner_right,
         f"Cap: {str(mem_cap) + ' MHz' if mem_cap else 'none'}",
         curses.color_pair(CP_YELLOW) if mem_cap else dim_attr,
     )
 
     flags_row = clk_top + 3
-    _safe_add(stdscr, flags_row, 3, "HW/SW   ", curses.A_BOLD)
+    _safe_add(stdscr, flags_row, inner_left, "HW/SW   ", curses.A_BOLD)
     fx = 13
     any_flag = False
     for label, flag_on, f_pair in (
@@ -551,74 +577,78 @@ def _draw_tui(
     ):
         if flag_on:
             any_flag = True
-            _safe_add(stdscr, flags_row, fx, label, curses.color_pair(f_pair) | curses.A_BOLD)
+            _safe_add_clipped(stdscr, flags_row, fx, inner_right, label, curses.color_pair(f_pair) | curses.A_BOLD)
             fx += len(label) + 2
     if not any_flag:
-        _safe_add(stdscr, flags_row, fx, "NONE", curses.color_pair(CP_GREEN) | curses.A_BOLD)
+        _safe_add_clipped(stdscr, flags_row, fx, inner_right, "NONE", curses.color_pair(CP_GREEN) | curses.A_BOLD)
 
     if state and active:
         pause_f = float(state.get("pause_fraction", 0.0))
         clamp_ok = bool(state.get("clock_clamp_available", True))
         reason = str(state.get("reason", ""))
         age = state.get("_age_s", "?")
-        _safe_add(
+        _safe_add_clipped(
             stdscr,
             clk_top + 4,
-            3,
+            inner_left,
+            inner_right,
             f"Daemon: clamp={'on' if clamp_ok else 'fallback'}  duty={pause_f:.0%}  age={age}s  •  {reason}",
             dim_attr,
         )
     elif state:
-        _safe_add(
+        _safe_add_clipped(
             stdscr,
             clk_top + 4,
-            3,
+            inner_left,
+            inner_right,
             f"Daemon state STALE ({state.get('_age_s', '?')}s ago) — check systemctl status gpu-throttle.service",
             curses.color_pair(CP_YELLOW),
         )
     else:
-        _safe_add(
+        _safe_add_clipped(
             stdscr,
             clk_top + 4,
-            3,
+            inner_left,
+            inner_right,
             "Daemon not running — run: sudo systemctl status gpu-throttle.service",
             curses.color_pair(CP_RED),
         )
 
-    # 3. Processes panel (fills remaining vertical space above footer)
+    # 3. Processes panel
     proc_top = clk_top + clk_h
     proc_h = max(3, max_y - proc_top - 1)
     paused_set = set(int(p) for p in ((state or {}).get("paused_pids") or [])) if (state and active) else set()
     _draw_box(
         stdscr,
         proc_top,
-        1,
+        panel_left,
         proc_h,
         panel_w,
         f"Active GPU Processes ({len(tel.apps)})",
         border_attr,
     )
     if proc_h >= 4:
-        _safe_add(
+        _safe_add_clipped(
             stdscr,
             proc_top + 1,
-            3,
+            inner_left,
+            inner_right,
             f"{'PID':>8}  {'VRAM(MiB)':>9}  {'STATE':<8}  PROCESS",
             curses.A_BOLD | curses.color_pair(CP_CYAN),
         )
         max_rows = proc_h - 3
         if not tel.apps:
             if max_rows >= 1:
-                _safe_add(stdscr, proc_top + 2, 3, "(no active GPU compute processes)", dim_attr)
+                _safe_add_clipped(stdscr, proc_top + 2, inner_left, inner_right, "(no active GPU compute processes)", dim_attr)
         else:
             for idx, app in enumerate(tel.apps[:max_rows]):
                 row_y = proc_top + 2 + idx
                 is_paused = app.pid in paused_set
                 st_label = "PAUSED" if is_paused else "RUNNING"
                 st_attr = curses.color_pair(CP_RED if is_paused else CP_GREEN) | curses.A_BOLD
-                _safe_add(stdscr, row_y, 3, f"{app.pid:>8}  {app.used_mem_mib:>9}  ")
-                _safe_add(stdscr, row_y, 24, f"{st_label:<8}", st_attr)
-                _safe_add(stdscr, row_y, 34, app.name)
+                _safe_add_clipped(stdscr, row_y, inner_left, inner_right, f"{app.pid:>8}  {app.used_mem_mib:>9}  ")
+                _safe_add_clipped(stdscr, row_y, 24, inner_right, f"{st_label:<8}", st_attr)
+                _safe_add_clipped(stdscr, row_y, 34, inner_right, app.name)
 
     # Footer bar
     footer_attr = curses.color_pair(CP_HEADER)
@@ -626,9 +656,13 @@ def _draw_tui(
     status_tag = "PAUSED" if paused else f"every {interval_s:.1f}s"
     left_keys = " [q] Quit  [p] Pause/Resume  [+/-] Speed  [r] Refresh"
     right_tag = f"{status_tag} "
-    _safe_add(stdscr, max_y - 1, 0, left_keys, footer_attr | curses.A_BOLD)
-    if max_x > len(left_keys) + len(right_tag) + 2:
+    if max_x >= len(left_keys) + len(right_tag) + 2:
+        _safe_add(stdscr, max_y - 1, 0, left_keys, footer_attr | curses.A_BOLD)
         _safe_add(stdscr, max_y - 1, max_x - len(right_tag), right_tag, footer_attr)
+    else:
+        compact_keys = " [q]Quit [p]Pause [+/-]Spd [r]Ref"
+        _safe_add_clipped(stdscr, max_y - 1, 0, max_x - len(right_tag) - 1, compact_keys, footer_attr | curses.A_BOLD)
+        _safe_add(stdscr, max_y - 1, max(0, max_x - len(right_tag)), right_tag, footer_attr)
 
     stdscr.refresh()
 
@@ -678,7 +712,7 @@ def run_tui(args: argparse.Namespace) -> int:
             if ch == -1:
                 time.sleep(0.05)
                 continue
-            if ch in (ord("q"), ord("Q"), 27):  # q / Esc
+            if ch in (ord("q"), ord("Q"), 27):
                 return 0
             if ch in (ord("p"), ord("P"), ord(" ")):
                 paused = not paused
@@ -701,12 +735,13 @@ def run_tui(args: argparse.Namespace) -> int:
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Monitor NVIDIA MX230 and gpu-throttle status")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--watch", action="store_true", help="Launch live full-screen curses TUI")
     parser.add_argument("--plain", action="store_true", help="Use plain ANSI output instead of curses TUI")
     parser.add_argument("--interval", type=float, default=1.0, help="Refresh interval in seconds (0.5-5.0)")
     parser.add_argument("--once", action="store_true", help="Print one snapshot and exit")
     parser.add_argument("--json", action="store_true", help="Print snapshot as JSON and exit")
-    parser.add_argument("--history", type=int, default=80, help="Temperature history window size")
+    parser.add_argument("--history", type=int, default=300, help="Temperature history window size")
     parser.add_argument("--gpu-index", type=int, default=0, help="GPU index")
     parser.add_argument("--state-file", type=Path, default=None, help="Explicit state.json path")
     return parser.parse_args(argv)
@@ -715,7 +750,6 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
 def main(argv: Optional[List[str]] = None) -> int:
     args = parse_args(argv)
 
-    # Interactive TUI when --watch or no output flag on a real TTY
     wants_once = args.once or args.json or args.plain or not sys.stdout.isatty()
     if (args.watch and not args.plain and not args.json and not args.once and sys.stdout.isatty()) or (
         not wants_once and not args.watch
@@ -736,6 +770,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
             if args.json:
                 payload = {
+                    "version": __version__,
                     "gpu_name": tel.gpu_name,
                     "timestamp": tel.timestamp,
                     "temp_c": tel.temp_c,

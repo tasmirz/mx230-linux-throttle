@@ -27,6 +27,7 @@ import time
 from typing import Callable, Iterable, List, Optional, Sequence, Set, Tuple
 
 LOG = logging.getLogger("gpu-throttle")
+__version__ = "0.1.0"
 
 MODE_NORMAL = "NORMAL"
 MODE_THROTTLING = "THROTTLING"
@@ -766,6 +767,7 @@ class GpuThrottleDaemon:
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="NVIDIA MX230 thermal throttling daemon")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--config", type=Path, default=None, help="Path to gpu-throttle.conf")
     parser.add_argument("--dry-run", action="store_true", help="Log actions without clamping clocks or pausing PIDs")
     parser.add_argument("--once", action="store_true", help="Run a single poll step, print JSON, and exit")
